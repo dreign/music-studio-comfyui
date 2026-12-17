@@ -31,8 +31,8 @@ const SEGMENT_LABEL = {
   rap:"说唱 Rap", intro:"前奏", outro:"尾奏", inst:"间奏", other:"其他",
 };
 const SEGMENT_COLOR = {
-  verse:"#6db4d8", chorus:"#e3796a", prechorus:"#e2ab54", bridge:"#ad97d2",
-  rap:"#72c095", intro:"#8d887b", outro:"#8d887b", inst:"#8d887b", other:"#e8a33d",
+  verse:"#0071d9", chorus:"#e8382c", prechorus:"#c77700", bridge:"#8e44d4",
+  rap:"#1e9e4a", intro:"#7c7c82", outro:"#7c7c82", inst:"#7c7c82", other:"#007aff",
 };
 
 /* 判断一行是否为段落标记，返回归一化类型或 null
@@ -364,7 +364,7 @@ function renderAnalysis(rep){
       <div class="curve">${rep.emotion_curve.map(c=>{
         const h = Math.min(100, Math.abs(c.score)*12+8);
         const neg = c.score<0;
-        return `<div><div class="curve-bar" style="height:${h}px;${neg?"background:linear-gradient(180deg,var(--led-red),rgba(224,100,79,.25))":""}"></div></div>`;
+        return `<div><div class="curve-bar" style="height:${h}px;${neg?"background:linear-gradient(180deg,var(--led-red),rgba(255,59,48,.25))":""}"></div></div>`;
       }).join("")}</div>
       <div style="display:flex;gap:4px;overflow:auto">${rep.emotion_curve.map(c=>`<div class="curve-label" style="flex:1;min-width:36px">${escapeHtml(c.type||c.section||"")}</div>`).join("")}</div>
       <div style="font-size:11px;color:var(--txt3);margin-top:8px">副歌重复 ${rep.chorus_repeat} 次</div>
