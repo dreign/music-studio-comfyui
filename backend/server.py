@@ -760,14 +760,21 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     return self._send(200, {"ok": False, "error": str(e)})
             if path == "/api/audio":
-                # 代理 ComfyUI output 音频
+                # 代理 ComfyUI output 音频（本地存在时支持 Range，供详情页试听/歌词跳转）
                 filename = qs.get("filename", [""])[0]
                 subfolder = qs.get("subfolder", [""])[0]
                 ftype = qs.get("type", ["output"])[0]
+                ext = os.path.splitext(filename)[1].lower()
+                ctype = "audio/mpeg" if ext == ".mp3" else ("audio/wav" if ext == ".wav" else ("audio/flac" if ext == ".flac" else "application/octet-stream"))
+                if ftype == "output":
+                    try:
+                        fpath = editor_engine._output_file(subfolder, filename)
+                    except Exception:
+                        fpath = None
+                    if fpath and os.path.isfile(fpath):
+                        return self.serve_audio_range(fpath, ctype)
                 upstream = f"{COMFY}/view?filename={urllib.parse.quote(filename)}&subfolder={urllib.parse.quote(subfolder)}&type={ftype}"
                 data = urllib.request.urlopen(upstream, timeout=30).read()
-                ext = os.path.splitext(filename)[1].lower()
-                ctype = "audio/mpeg" if ext == ".mp3" else ("audio/wav" if ext == ".wav" else "application/octet-stream")
                 return self._send(200, data, ctype)
             # ---------------- 音频编辑（混音台） ----------------
             if path == "/api/editor/library":

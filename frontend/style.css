@@ -479,18 +479,50 @@ body{
 .detail-filled .df-ok{font-weight:650;white-space:nowrap}
 .detail-filled .df-sub{color:var(--ink-2);flex:1;min-width:140px;line-height:1.5}
 .detail-filled .btn-outline{padding:5px 11px;font-size:11.5px;flex:none;white-space:nowrap}
-.detail-lrc{
-  margin-top:8px;border:1px solid var(--line-2);background:#fbfbfd;border-radius:10px;padding:9px 11px;
+/* 历史详情：左右两栏（左信息 / 右同步歌词） */
+#detailModal .modal-box{width:min(1000px,100%);max-height:86vh}
+#detailModal.no-side .modal-box{width:min(660px,100%)}
+#detailModal .modal-body{padding:0;overflow:hidden;display:flex;flex-direction:column;flex:1;min-height:0}
+#detailBody{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
+#detailBody > .detail-filled{margin:14px 20px 0;flex:none}
+.detail-cols{flex:1;min-height:0;display:flex}
+.detail-main{flex:1;min-width:0;overflow-y:auto;padding:18px 20px}
+.detail-side{
+  width:300px;flex:none;min-height:0;display:flex;flex-direction:column;
+  border-left:1px solid var(--line-2);background:#fbfbfd;
 }
-.detail-lrc-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--ink-2)}
-.detail-lrc-head span{flex:1;min-width:130px;font-weight:600}
-.detail-lrc-head .btn-outline{padding:4px 10px;font-size:11px;text-decoration:none;white-space:nowrap}
-.detail-lrc details{margin-top:6px}
-.detail-lrc summary{cursor:pointer;font-size:11px;color:var(--sig);outline:none;user-select:none}
-.detail-lrc pre{
-  margin:7px 0 0;max-height:200px;overflow:auto;background:#fff;border:1px solid var(--line-2);border-radius:8px;
-  padding:8px 10px;font-family:var(--font-mono,ui-monospace,Consolas,monospace);font-size:10.5px;line-height:1.65;
+.detail-side-head{padding:14px 16px 11px;border-bottom:1px solid var(--line-2);flex:none}
+.detail-side-title{display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:650;color:var(--ink);margin-bottom:5px}
+.detail-side-badge{font-size:9px;font-weight:600;padding:1px 6px;border-radius:5px;background:rgba(0,122,255,.10);color:var(--sig);letter-spacing:.3px}
+.detail-side-sub{font-size:10.5px;color:var(--ink-3);line-height:1.6;margin-bottom:9px}
+.detail-side-head .btn-outline{padding:4px 10px;font-size:11px;text-decoration:none;white-space:nowrap}
+.detail-ly-list{position:relative;flex:1;min-height:0;overflow-y:auto;padding:10px 8px 18px;scroll-behavior:smooth}
+.detail-ly-line{
+  padding:6px 10px;margin-bottom:2px;border-left:3px solid transparent;border-radius:8px;
+  font-size:12.5px;line-height:1.55;color:var(--ink-2);cursor:pointer;word-break:break-word;
+  transition:background .18s var(--ease),color .18s var(--ease),font-size .18s var(--ease);
+}
+.detail-ly-line:hover{background:rgba(0,0,0,.045);color:var(--ink)}
+.detail-ly-line.past{color:var(--ink-3)}
+.detail-ly-line.gap{color:var(--ink-3);letter-spacing:3px;font-size:11px;text-align:center}
+.detail-ly-line.gap.on{color:var(--sig);letter-spacing:3px}
+.detail-ly-line.on{
+  background:linear-gradient(90deg,rgba(0,122,255,.16),rgba(0,122,255,.04));
+  border-left-color:var(--sig);color:var(--sig);font-weight:650;
+  box-shadow:0 1px 5px rgba(0,122,255,.10);
+}
+.detail-ly-raw{flex:1;min-height:0;overflow-y:auto;padding:12px 16px;white-space:pre-wrap;font-size:12.5px;line-height:1.8;color:var(--ink-2);word-break:break-word}
+.detail-side-foot{padding:8px 12px;border-top:1px solid var(--line-2);flex:none;font-size:10.5px;color:var(--ink-3)}
+.detail-side-foot summary{cursor:pointer;font-size:10.5px;color:var(--sig);outline:none;user-select:none}
+.detail-side-foot pre{
+  margin:6px 0 0;max-height:120px;overflow:auto;background:#fff;border:1px solid var(--line-2);border-radius:8px;
+  padding:7px 9px;font-family:var(--font-mono,ui-monospace,Consolas,monospace);font-size:10px;line-height:1.6;
   color:var(--ink-2);white-space:pre-wrap;word-break:break-word;
+}
+@media(max-width:720px){
+  .detail-side{width:215px}
+  .detail-main{padding:14px}
+  .detail-side-head{padding:12px 11px 9px}
 }
 .detail-section h4{font-size:11px;color:var(--ink-3);letter-spacing:.4px;margin-bottom:8px;font-weight:650}
 .detail-lyrics{white-space:pre-wrap;background:var(--well);border:1px solid var(--line-2);border-radius:9px;padding:12px;font-size:12.5px;line-height:1.75;max-height:240px;overflow:auto}

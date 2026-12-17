@@ -1187,7 +1187,94 @@ async function loadHistory(){
   }catch(e){}
 }
 let detailRecord=null;
+/* ===== 详情页右侧同步歌词 ===== */
+const detailLy = {lines:[], active:-1, audio:null, raf:0, list:null, lineEls:[]};
+function stopDetailLySync(){
+  if(detailLy.raf){ cancelAnimationFrame(detailLy.raf); detailLy.raf=0; }
+  if(detailLy.audio){ try{ detailLy.audio.pause(); }catch(e){} }
+  detailLy.audio=null;
+}
+function closeDetailModal(){
+  stopDetailLySync();
+  $("#detailModal").style.display="none";
+}
+function parseDetailLrc(text){
+  const lines=[];
+  String(text||"").split(/\r?\n/).forEach(raw=>{
+    const tags=[...raw.matchAll(/\[(\d{1,3}):(\d{1,2}(?:\.\d{1,3})?)\]/g)];
+    if(!tags.length) return;
+    const txt=raw.replace(/\[[^\]]*\]/g,"").trim();
+    tags.forEach(m=>{
+      const t=parseInt(m[1],10)*60+parseFloat(m[2]);
+      lines.push({t, text:txt||"♪", gap:!txt});
+    });
+  });
+  lines.sort((a,b)=>a.t-b.t);
+  return lines;
+}
+function updateDetailLyric(t, doScroll){
+  const lines=detailLy.lines;
+  if(!lines.length) return;
+  let idx=-1;
+  for(let i=0;i<lines.length;i++){ if(lines[i].t <= t+0.06) idx=i; else break; }
+  if(idx===detailLy.active) return;
+  detailLy.active=idx;
+  detailLy.lineEls.forEach((el,i)=>{
+    el.classList.toggle("on", i===idx);
+    el.classList.toggle("past", i<idx);
+  });
+  if(doScroll && idx>=0){
+    const el=detailLy.lineEls[idx], box=detailLy.list;
+    if(el && box){
+      const top=el.offsetTop - box.clientHeight/2 + el.offsetHeight/2;
+      try{ box.scrollTo({top:Math.max(0,top), behavior:"smooth"}); }catch(e){ box.scrollTop=Math.max(0,top); }
+    }
+  }
+}
+function bindDetailLyrics(){
+  const list=$("#detailLyList");
+  if(!list) return;
+  detailLy.list=list;
+  detailLy.lineEls=Array.from(list.querySelectorAll(".detail-ly-line"));
+  detailLy.active=-1;
+  const audios=Array.from(document.querySelectorAll("#detailBody audio"));
+  const tick=()=>{
+    const a=detailLy.audio;
+    if(!a){ detailLy.raf=0; return; }
+    updateDetailLyric(a.currentTime||0, true);
+    if(!a.paused && !a.ended) detailLy.raf=requestAnimationFrame(tick);
+    else detailLy.raf=0;
+  };
+  audios.forEach(a=>{
+    a.addEventListener("play", ()=>{
+      detailLy.audio=a;
+      if(!detailLy.raf) detailLy.raf=requestAnimationFrame(tick);
+    });
+    a.addEventListener("pause", ()=>{
+      if(detailLy.audio===a && detailLy.raf){ cancelAnimationFrame(detailLy.raf); detailLy.raf=0; }
+    });
+    a.addEventListener("ended", ()=>{
+      if(detailLy.audio===a && detailLy.raf){ cancelAnimationFrame(detailLy.raf); detailLy.raf=0; }
+    });
+    a.addEventListener("seeked", ()=>{
+      if(!detailLy.audio || detailLy.audio===a) updateDetailLyric(a.currentTime||0, true);
+    });
+    a.addEventListener("timeupdate", ()=>{
+      if(a.paused && detailLy.audio===a) updateDetailLyric(a.currentTime||0, true);
+    });
+  });
+  if(audios.length) detailLy.audio=audios[0];
+  list.addEventListener("click", e=>{
+    const el=e.target.closest(".detail-ly-line");
+    if(!el) return;
+    const t=parseFloat(el.dataset.t)||0;
+    const a=detailLy.audio || audios[0];
+    if(a){ try{ a.currentTime=Math.max(0, t); }catch(err){} }
+    updateDetailLyric(t, true);
+  });
+}
 function renderDetail(d, filled, lrcText){
+  stopDetailLySync();
   detailRecord = d;
   $("#detailTitle").textContent = d.title||"作品详情";
   const outs = (d.outputs||[]).map(f=>{
@@ -1202,32 +1289,55 @@ function renderDetail(d, filled, lrcText){
     <div class="rc-row"><span>主导情绪</span><b>${d.analysis.summary.dominant_emotion}</b></div>
     <div class="rc-row"><span>段落 / 句数</span><b>${d.analysis.summary.total_sections} / ${d.analysis.summary.total_lines}</b></div>
     <div class="style-output">${escapeHtml(d.analysis.generated_style)}</div></div>`; }
-  const lrcHtml = lrcText ? `<div class="detail-lrc">
-      <div class="detail-lrc-head">
-        <span>♪ 已自动生成同步歌词 LRC${d.lrc && d.lrc.source === "timestamps" ? "（按段落时间标记）" : "（时间轴按段落 / 句长估算）"}</span>
-        <a class="btn-outline accent" href="/api/history/lrc?id=${encodeURIComponent(d.id)}" download>↓ 下载 .lrc</a>
+  const lyLines = lrcText ? parseDetailLrc(lrcText) : [];
+  let sideHtml = "";
+  if(lrcText || d.lyrics){
+    const srcNote = d.lrc && d.lrc.source === "timestamps" ? "按段落时间标记" : "时间轴按段落 / 句长估算";
+    let bodyHtml;
+    if(lyLines.length){
+      bodyHtml = `<div class="detail-ly-list" id="detailLyList">${lyLines.map((l,i)=>
+        `<div class="detail-ly-line${l.gap?" gap":""}" data-i="${i}" data-t="${l.t}" title="点击跳转到该句">${escapeHtml(l.text)}</div>`).join("")}</div>`;
+    }else{
+      bodyHtml = `<div class="detail-ly-raw">${escapeHtml(d.lyrics||"（暂无歌词）")}</div>`;
+    }
+    sideHtml = `<aside class="detail-side">
+      <div class="detail-side-head">
+        <div class="detail-side-title"><span>♪ 同步歌词</span><span class="detail-side-badge">${lyLines.length?"LRC":"原文"}</span></div>
+        <div class="detail-side-sub">${lyLines.length?`播放时歌词自动高亮并滚动 · ${srcNote} · 点击任意行可跳转进度`:"该作品暂无 LRC 时间轴，以下为歌词原文"}</div>
+        ${lyLines.length?`<a class="btn-outline accent" href="/api/history/lrc?id=${encodeURIComponent(d.id)}" download>↓ 下载 .lrc</a>`:""}
       </div>
-      <details><summary>查看 LRC 内容</summary><pre>${escapeHtml(lrcText)}</pre></details>
-    </div>` : "";
+      ${bodyHtml}
+      ${lyLines.length?`<div class="detail-side-foot"><details><summary>查看 LRC 原文</summary><pre>${escapeHtml(lrcText)}</pre></details></div>`:""}
+    </aside>`;
+  }
   const fillBar = filled ? `<div class="detail-filled">
       <span class="df-ok">✓ 已填充回编辑区</span>
       <span class="df-sub">${filled.modelOk ? escapeHtml(modelName(d.model)) : escapeHtml(modelName(d.model))+"（本机未就绪，保留当前模型）"} · ${d.mode==="imitate"?"仿写":"创作"} · 风格 / 歌词 / 参数</span>
       <button class="btn-outline accent" id="detailBackEdit">回到编辑区</button>
     </div>` : "";
-  $("#detailBody").innerHTML = fillBar + `
-    <div class="detail-section"><h4>音频</h4>${outs}${lrcHtml}</div>
-    <div class="detail-section"><h4>基本信息</h4>
-      <div class="rc-row"><span>模型</span><b>${modelName(d.model)}</b></div>
-      <div class="rc-row"><span>模式</span><b>${d.mode==="imitate"?"仿写":"创作"}</b></div>
-      <div class="rc-row"><span>时间</span><b>${d.created_at||""}</b></div>
-      ${params}</div>
-    ${analysisHtml}
-    <div class="detail-section"><h4>风格提示词</h4><div class="detail-lyrics">${escapeHtml(d.style||"")}</div></div>
-    <div class="detail-section"><h4>歌词</h4><div class="detail-lyrics">${escapeHtml(d.lyrics||"")}</div></div>`;
+  $("#detailBody").innerHTML = fillBar + `<div class="detail-cols">
+    <div class="detail-main">
+      <div class="detail-section"><h4>音频</h4>${outs}</div>
+      <div class="detail-section"><h4>基本信息</h4>
+        <div class="rc-row"><span>模型</span><b>${modelName(d.model)}</b></div>
+        <div class="rc-row"><span>模式</span><b>${d.mode==="imitate"?"仿写":"创作"}</b></div>
+        <div class="rc-row"><span>时间</span><b>${d.created_at||""}</b></div>
+        ${params}</div>
+      ${analysisHtml}
+      <div class="detail-section"><h4>风格提示词</h4><div class="detail-lyrics">${escapeHtml(d.style||"")}</div></div>
+    </div>
+    ${sideHtml}
+  </div>`;
+  $("#detailModal").classList.toggle("no-side", !sideHtml);
   $("#detailModal").style.display="grid";
+  detailLy.lines = lyLines;
+  detailLy.active = -1;
+  detailLy.lineEls = [];
+  detailLy.list = null;
+  if(lyLines.length) bindDetailLyrics();
   const back = $("#detailBackEdit");
   if(back) back.addEventListener("click", ()=>{
-    $("#detailModal").style.display="none";
+    closeDetailModal();
     window.scrollTo({top:0,behavior:"smooth"});
     const el = $("#styleInput");
     if(el){ try{ el.scrollIntoView({block:"center",behavior:"smooth"}); }catch(e){} }
@@ -1343,8 +1453,8 @@ function bind(){
     const redoBtn = e.target.closest(".sfx-redo");
     if(redoBtn){ redoSfxPrompt(parseInt(redoBtn.dataset.promptIndex)); }
   });
-  $("#modalClose").addEventListener("click",()=>$("#detailModal").style.display="none");
-  $("#detailModal").addEventListener("click",e=>{ if(e.target.id==="detailModal") $("#detailModal").style.display="none"; });
+  $("#modalClose").addEventListener("click",()=>closeDetailModal());
+  $("#detailModal").addEventListener("click",e=>{ if(e.target.id==="detailModal") closeDetailModal(); });
   $("#playBtn").addEventListener("click",()=>{
     const a=$("#audioEl"); if(a.paused){a.play();$("#playBtn").textContent="❚❚";}else{a.pause();$("#playBtn").textContent="▶";}
   });
