@@ -44,16 +44,6 @@
       </div>
     </section>
 
-    <section class="block" id="styleBlock">
-      <div class="block-title">
-        风格 / 提示词
-        <button class="mini-link" id="applyAnalyzedStyle" style="display:none">套用解读风格</button>
-      </div>
-      <textarea id="styleInput" class="style-input" rows="4"
-        placeholder="描述你想要的音乐风格，例如：中文古风，古琴与竹笛，温柔女声，诗意，略带忧伤…"></textarea>
-      <div class="preset-chips" id="stylePresets"></div>
-    </section>
-
     <section class="block">
       <div class="block-title">生成参数</div>
       <div class="param-grid">
@@ -90,6 +80,24 @@
 
   <!-- 中间主工作区 -->
   <section class="panel main-panel">
+
+    <!-- 风格 / 提示词（移到歌词上方） -->
+    <div class="style-section" id="styleBlock">
+      <div class="style-head">
+        <h2>风格 / 提示词</h2>
+        <div class="style-head-right">
+          <span class="vocal-label">人声</span>
+          <div class="vocal-toggle" id="vocalToggle">
+            <button class="vocal-btn" data-vocal="male" title="男声">♂ 男声</button>
+            <button class="vocal-btn" data-vocal="female" title="女声">♀ 女声</button>
+          </div>
+          <button class="mini-link" id="applyAnalyzedStyle" style="display:none">套用解读风格</button>
+        </div>
+      </div>
+      <textarea id="styleInput" class="style-input" rows="3"
+        placeholder="描述你想要的音乐风格，例如：中文古风，古琴与竹笛，诗意，略带忧伤…"></textarea>
+      <div class="preset-chips" id="stylePresets"></div>
+    </div>
 
     <!-- 歌词编辑器 -->
     <div class="lyrics-section">
@@ -132,6 +140,29 @@
           <button class="btn-outline accent" id="rewriteBtn" style="display:none">✎ 生成仿写框架</button>
         </div>
       </div>
+
+      <!-- 参考音频（仿写模式） -->
+      <div class="ref-audio-box">
+        <div class="ref-head">
+          <div class="ref-title">
+            <span class="ref-icon">♪</span>
+            <div>
+              <div class="ref-name">参考音频</div>
+              <div class="ref-sub">上传 mp3 / m4a，仿写将提取其旋律走向（最多 30MB）</div>
+            </div>
+          </div>
+          <button class="btn-outline" id="refUploadBtn">＋ 上传音频</button>
+          <input type="file" id="refFileInput" accept=".mp3,.m4a,audio/mpeg,audio/mp4" style="display:none">
+        </div>
+        <div class="ref-current" id="refCurrent" style="display:none">
+          <span class="ref-current-dot"></span>
+          <span class="ref-current-name" id="refCurrentName"></span>
+          <audio id="refPreview" controls></audio>
+          <button class="ref-remove" id="refRemove" title="移除参考音频">×</button>
+        </div>
+        <div class="ref-list" id="refList"></div>
+      </div>
+
       <div class="analysis-empty" id="analysisEmpty">
         <div class="empty-icon">◈</div>
         <div>点击「解读当前歌词」查看分析报告</div>

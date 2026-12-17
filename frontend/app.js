@@ -11,6 +11,8 @@ let state = {
   pollTimer: null,
   analysis: null,
   currentOutputs: null,
+  vocal: [],            // 人声选择：male / female，默认都不选
+  reference: null,      // 当前选中的参考音频 {local, comfy_name, original, ...}
 };
 
 /* 段落标记配置（与后端歌词引擎保持一致） */
@@ -177,6 +179,9 @@ function collectConfig(){
     keyscale: $("#keyscale").value,
     timesignature: $("#timesignature").value,
     language: $("#language").value,
+    vocal: state.vocal.slice(),
+    reference_audio: state.reference ? state.reference.comfy_name : "",
+    reference_name: state.reference ? (state.reference.original||state.reference.local) : "",
     analysis: state.analysis,
     client_id: "ms_web_" + Math.random().toString(36).slice(2,9),
   };
@@ -186,6 +191,9 @@ async function generate(){
   if(!cfg.style){ toast("请先填写风格/提示词","error"); $("#styleInput").focus(); return; }
   if(!cfg.lyrics.trim()){ toast("请先填写歌词","error"); $("#lyricsInput").focus(); return; }
   if(!cfg.model){ toast("请先选择一个模型","error"); return; }
+  if(cfg.mode==="imitate" && !cfg.reference_audio){
+    toast("仿写模式需先上传 mp3 / m4a 参考音频","error"); return;
+  }
   const btn = $("#generateBtn");
   btn.disabled = true; btn.innerHTML = "<span>◌</span> 生成中…";
   $("#outputIdle").style.display="none";
@@ -247,6 +255,64 @@ function showPlayer(outputs, job){
   $("#player").style.display="flex";
 }
 function modelName(k){ return ({yue2:"YuE2 中文歌曲",minimax_music3:"MiniMax Music 3",ace_step15:"ACE-Step 1.5"})[k]||k; }
+
+/* ===== 人声选择 ===== */
+function toggleVocal(v){
+  const i = state.vocal.indexOf(v);
+  if(i>=0) state.vocal.splice(i,1); else state.vocal.push(v);
+  $$(".vocal-btn").forEach(b=>b.classList.toggle("active", state.vocal.includes(b.dataset.vocal)));
+}
+
+/* ===== 参考音频 ===== */
+function setReference(ref){
+  state.reference = ref;
+  const box = $("#refCurrent");
+  if(ref){
+    box.style.display = "flex";
+    $("#refCurrentName").textContent = ref.original || ref.comfy_name;
+    $("#refPreview").src = API + "/api/reference/audio?name=" + encodeURIComponent(ref.local);
+    $$(".ref-chip").forEach(c=>c.classList.toggle("active", c.dataset.local===ref.local));
+  }else{
+    box.style.display = "none";
+    $("#refPreview").src = "";
+    $$(".ref-chip").forEach(c=>c.classList.remove("active"));
+  }
+}
+async function loadReferences(){
+  try{
+    const r = await fetch(API+"/api/reference").then(x=>x.json());
+    const items = r.items||[];
+    const box = $("#refList");
+    if(!items.length){ box.innerHTML = '<span class="ref-hint">暂无已上传的参考音频</span>'; return; }
+    box.innerHTML = items.map(it=>{
+      const name = it.original||it.local;
+      const size = (it.size/1024/1024).toFixed(1)+"MB";
+      return `<span class="ref-chip ${state.reference&&state.reference.local===it.local?"active":""}" data-local="${escapeHtml(it.local)}" title="点击选用">♪ ${escapeHtml(name)} · ${size}</span>`;
+    }).join("");
+    $$(".ref-chip").forEach(c=>c.addEventListener("click",()=>{
+      const it = items.find(x=>x.local===c.dataset.local);
+      if(it) setReference(it);
+    }));
+  }catch(e){ /* 忽略列表加载失败 */ }
+}
+async function uploadReference(file){
+  if(!file) return;
+  const ext = ("."+(file.name.split(".").pop()||"")).toLowerCase();
+  if(ext!==".mp3" && ext!==".m4a"){ toast("仅支持 mp3 / m4a 格式","error"); return; }
+  toast("正在上传参考音频…");
+  const fd = new FormData();
+  fd.append("image", file, file.name);
+  try{
+    const r = await fetch(API+"/api/reference/upload",{method:"POST",body:fd}).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"上传失败");
+    toast("参考音频已上传","success");
+    await loadReferences();
+    // 载入后自动选中刚上传的
+    const items = (await fetch(API+"/api/reference").then(x=>x.json())).items||[];
+    const fresh = items.find(x=>x.local===r.local);
+    if(fresh) setReference(fresh);
+  }catch(e){ toast("上传失败："+e.message,"error"); }
+}
 
 /* ===== 仿写解读 ===== */
 function switchMode(mode){
@@ -349,7 +415,7 @@ async function saveDraft(){
       method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({name, mode:cfg.mode, style:cfg.style, lyrics:cfg.lyrics, params:{
         duration:cfg.duration,seed:cfg.seed,bpm:cfg.bpm,keyscale:cfg.keyscale,
-        timesignature:cfg.timesignature,language:cfg.language}, model:cfg.model})
+        timesignature:cfg.timesignature,language:cfg.language}, model:cfg.model, vocal:cfg.vocal})
     }).then(x=>x.json());
     if(!r.ok) throw new Error(r.error||"保存失败");
     toast("草稿已保存","success"); loadDrafts();
@@ -369,6 +435,9 @@ function loadDraft(id){
     if(p.keyscale)$("#keyscale").value=p.keyscale;
     if(p.timesignature)$("#timesignature").value=p.timesignature;
     if(p.language)$("#language").value=p.language;
+    // 恢复人声选择
+    state.vocal = Array.isArray(d.vocal) ? d.vocal.slice() : [];
+    $$(".vocal-btn").forEach(b=>b.classList.toggle("active", state.vocal.includes(b.dataset.vocal)));
     switchMode(d.mode||"create");
     renderLyrics(); toast("草稿已载入","success");
     window.scrollTo({top:0,behavior:"smooth"});
@@ -485,6 +554,15 @@ function bind(){
   $("#analyzeBtn").addEventListener("click",analyze);
   $("#rewriteBtn").addEventListener("click",rewriteFramework);
   $("#applyAnalyzedStyle").addEventListener("click",applyStyle);
+  // 人声选择
+  $$(".vocal-btn").forEach(b=>b.addEventListener("click",()=>toggleVocal(b.dataset.vocal)));
+  // 参考音频上传
+  $("#refUploadBtn").addEventListener("click",()=>$("#refFileInput").click());
+  $("#refFileInput").addEventListener("change",e=>{
+    uploadReference(e.target.files[0]);
+    e.target.value = "";
+  });
+  $("#refRemove").addEventListener("click",()=>setReference(null));
   $("#refreshModels").addEventListener("click",()=>{ loadModels(); checkHealth(); toast("模型列表已刷新"); });
   $$(".bottom-tab").forEach(t=>t.addEventListener("click",()=>{
     $$(".bottom-tab").forEach(x=>x.classList.toggle("active",x===t));
@@ -503,6 +581,6 @@ function bind(){
 /* ===== 启动 ===== */
 (async function init(){
   buildLegend(); buildPresets(); bind(); renderLyrics();
-  await checkHealth(); await loadModels(); await loadHistory(); await loadDrafts();
+  await checkHealth(); await loadModels(); await loadHistory(); await loadDrafts(); loadReferences();
   setInterval(updateQueue,15000); updateQueue();
 })();

@@ -8,9 +8,10 @@
   4. 生成历史自动保存（含完整参数、歌词、解读、产物）
   5. 歌词仿写解读引擎
   6. 音频文件代理
+  7. 参考音频上传（仿写模式，mp3/m4a）
 """
 
-import os, json, time, uuid, urllib.request, urllib.error, threading
+import os, json, time, uuid, urllib.request, urllib.error, threading, re, mimetypes
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime
@@ -22,12 +23,21 @@ DATA = os.path.join(ROOT, "data")
 HISTORY_DIR = os.path.join(DATA, "history")
 DRAFTS_DIR = os.path.join(DATA, "drafts")
 OUTPUT_DIR = os.path.join(DATA, "output")
+REFERENCE_DIR = os.path.join(DATA, "reference")
 FRONTEND = os.path.join(ROOT, "frontend")
-for d in (HISTORY_DIR, DRAFTS_DIR, OUTPUT_DIR):
+for d in (HISTORY_DIR, DRAFTS_DIR, OUTPUT_DIR, REFERENCE_DIR):
     os.makedirs(d, exist_ok=True)
 
 COMFY = "http://127.0.0.1:8188"
 PORT = 8765
+
+# ComfyUI 的 input 目录（参考音频上传后送入这里，供 LoadAudio 读取）
+COMFY_INPUT = os.environ.get("COMFY_INPUT_DIR", r"C:\Users\Administrator\ComfyUI-Installs\ComfyUI\ComfyUI\input")
+AUDIO_ENCODER = "sheetsage2_bf16.safetensors"  # 旋律提取编码器
+
+# 允许上传的参考音频扩展名与大小上限（30MB）
+ALLOWED_AUDIO_EXT = {".mp3", ".m4a"}
+MAX_AUDIO_BYTES = 30 * 1024 * 1024
 
 # 生成任务内存跟踪 {prompt_id: {...}}
 JOBS = {}
@@ -96,8 +106,17 @@ def discover_models():
     }
 
 # ---------------- 工作流构造 ----------------
+def apply_vocal(style, vocal):
+    """把男声/女声选择注入风格提示词（两者都不选则原样返回）"""
+    hints = {"male": "男声, male vocal, deep masculine voice",
+             "female": "女声, female vocal, soft feminine voice"}
+    parts = [hints[v] for v in ("male", "female") if v in (vocal or []) and v in hints]
+    if not parts:
+        return style
+    return ", ".join(parts) + ", " + (style or "")
+
 def build_yue2_prompt(cfg):
-    style = cfg["style"]
+    style = apply_vocal(cfg["style"], cfg.get("vocal"))
     lyrics = cfg["lyrics"]
     seed = int(cfg.get("seed", 0))
     duration = float(cfg.get("duration", 90))
@@ -106,6 +125,33 @@ def build_yue2_prompt(cfg):
     mode = cfg.get("yue2_mode", "full")
     if mode not in ("full", "melody"):
         mode = "full"
+
+    # 有参考音频时，走 music-cover 链路：LoadAudio → AudioEncoder → SheetSage2(ABC) → YuE2(melody)
+    ref = (cfg.get("reference_audio") or "").strip()
+    if ref:
+        return {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
+            "6": {"class_type": "SeedNode", "inputs": {"seed": seed, "control_after_generate": "fixed"}},
+            "30": {"class_type": "LoadAudio", "inputs": {"audio": ref}},
+            "31": {"class_type": "AudioEncoderLoader", "inputs": {"audio_encoder_name": AUDIO_ENCODER}},
+            "32": {"class_type": "SheetSage2AudioToABC", "inputs": {
+                "audio_encoder": ["31", 0], "audio": ["30", 0], "mode": "melody"}},
+            "25": {"class_type": "YuE2GenerateMusic", "inputs": {
+                "clip": ["1", 1], "style": style, "lyrics": lyrics, "abc": ["32", 0],
+                "seed": ["6", 0], "mode": "melody", "max_duration": duration,
+                "temperature": 1.0, "top_p": 0.95, "top_k": 100,
+                "repetition_penalty": 1.2, "cfg_scale": 1.0}},
+            "18": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["25", 0]}},
+            "5": {"class_type": "EmptyYuE2LatentAudio", "inputs": {"seconds": ["25", 1], "batch_size": 1}},
+            "8": {"class_type": "KSampler", "inputs": {
+                "model": ["1", 0], "seed": ["6", 0], "steps": 32, "cfg": 1.0,
+                "sampler_name": "dpm_2", "scheduler": "sgm_uniform",
+                "positive": ["25", 0], "negative": ["18", 0],
+                "latent_image": ["5", 0], "denoise": 1.0}},
+            "9": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["8", 0], "vae": ["1", 2]}},
+            "26": {"class_type": "SaveAudioMP3", "inputs": {
+                "audio": ["9", 0], "filename_prefix": "MusicStudio/cover", "quality": "320k"}},
+        }
     return {
         "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
         "6": {"class_type": "SeedNode", "inputs": {"seed": seed, "control_after_generate": "fixed"}},
@@ -127,7 +173,7 @@ def build_yue2_prompt(cfg):
     }
 
 def build_minimax_prompt(cfg):
-    caption = cfg["style"]
+    caption = apply_vocal(cfg["style"], cfg.get("vocal"))
     lyrics = cfg["lyrics"]
     seed = int(cfg.get("seed", 0))
     duration = float(cfg.get("duration", 90))
@@ -154,7 +200,7 @@ def build_minimax_prompt(cfg):
     }
 
 def build_ace_prompt(cfg):
-    tags = cfg["style"]
+    tags = apply_vocal(cfg["style"], cfg.get("vocal"))
     lyrics = cfg["lyrics"]
     seed = int(cfg.get("seed", 0))
     duration = float(cfg.get("duration", 90))
@@ -278,6 +324,62 @@ def poll_job(prompt_id, rec):
     rec["status"] = "timeout"
     history_record(rec)
 
+# ---------------- 参考音频上传 ----------------
+def safe_audio_name(original, token):
+    """生成安全的 ComfyUI 文件名：MSREF_<短token>_<安全名>.<ext>，避免中文/特殊字符与覆盖"""
+    ext = os.path.splitext(original or "")[1].lower()
+    if ext not in ALLOWED_AUDIO_EXT:
+        ext = ".mp3"
+    base = os.path.splitext(os.path.basename(original or "ref"))[0]
+    base = re.sub(r"[^A-Za-z0-9_-]+", "_", base).strip("_")[:24] or "ref"
+    return f"MSREF_{token}_{base}{ext}"
+
+def upload_audio_to_comfy(local_path, filename):
+    """把本地音频送入 ComfyUI input 目录。优先走官方上传 API，失败则直接写盘。"""
+    boundary = "----MusicStudioBoundary" + uuid.uuid4().hex
+    with open(local_path, "rb") as f:
+        payload = f.read()
+    body = bytearray()
+    body += f"--{boundary}\r\n".encode()
+    body += f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'.encode()
+    body += b"Content-Type: application/octet-stream\r\n\r\n"
+    body += payload
+    body += f"\r\n--{boundary}\r\n".encode()
+    body += b'Content-Disposition: form-data; name="type"\r\n\r\n'
+    body += b"input\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        COMFY + "/upload/image", data=bytes(body),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        resp = json.loads(urllib.request.urlopen(req, timeout=40).read())
+        return resp.get("name", filename), resp.get("subfolder", ""), True
+    except Exception:
+        # 降级：直接写入 ComfyUI 的 input 目录
+        os.makedirs(COMFY_INPUT, exist_ok=True)
+        target = os.path.join(COMFY_INPUT, filename)
+        with open(target, "wb") as f:
+            f.write(payload)
+        return filename, "", False
+
+def list_reference_audio():
+    items = []
+    for fn in os.listdir(REFERENCE_DIR):
+        if os.path.splitext(fn)[1].lower() in ALLOWED_AUDIO_EXT:
+            p = os.path.join(REFERENCE_DIR, fn)
+            meta_path = p + ".json"
+            meta = load_json(meta_path, {}) or {}
+            items.append({
+                "local": fn,
+                "comfy_name": meta.get("comfy_name", ""),
+                "subfolder": meta.get("subfolder", ""),
+                "original": meta.get("original", fn),
+                "size": os.path.getsize(p),
+                "uploaded_at": meta.get("uploaded_at", ""),
+            })
+    items.sort(key=lambda x: x.get("uploaded_at", ""), reverse=True)
+    return items
+
 # ---------------- HTTP Handler ----------------
 class Handler(BaseHTTPRequestHandler):
     server_version = "MusicStudio/1.0"
@@ -315,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.serve_file(os.path.join(FRONTEND, "style.css"), "text/css; charset=utf-8")
             if path == "/api/health":
                 try:
-                    comfy_get("/object_info", timeout=10)
+                    comfy_get("/queue", timeout=10)  # 轻量心跳端点，避免每次拉取 9MB 的 object_info
                     return self._send(200, {"ok": True, "comfy": COMFY})
                 except Exception as e:
                     return self._send(200, {"ok": False, "comfy": COMFY, "error": str(e)})
@@ -329,6 +431,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": r is not None, "record": r})
             if path == "/api/drafts":
                 return self._send(200, {"ok": True, "drafts": drafts_index().get("drafts", [])})
+            if path == "/api/reference":
+                return self._send(200, {"ok": True, "items": list_reference_audio()})
+            if path == "/api/reference/audio":
+                # 代理本地已上传的参考音频，供前端 <audio> 预览
+                name = qs.get("name", [""])[0]
+                if not name or os.path.basename(name) != name:
+                    return self._send(400, {"ok": False, "error": "非法文件名"})
+                p = os.path.join(REFERENCE_DIR, name)
+                if not os.path.exists(p):
+                    return self._send(404, {"ok": False, "error": "文件不存在"})
+                ext = os.path.splitext(name)[1].lower()
+                ctype = "audio/mpeg" if ext == ".mp3" else "audio/mp4"
+                with open(p, "rb") as f:
+                    return self._send(200, f.read(), ctype)
             if path == "/api/draft/get":
                 did = qs.get("id", [""])[0]
                 r = load_json(os.path.join(DRAFTS_DIR, did + ".json"))
@@ -363,6 +479,45 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         path = u.path
         length = int(self.headers.get("Content-Length", 0))
+
+        # 参考音频上传走 multipart/form-data，单独处理
+        if path == "/api/reference/upload":
+            ctype = self.headers.get("Content-Type", "")
+            if "multipart/form-data" not in ctype:
+                return self._send(400, {"ok": False, "error": "需要 multipart/form-data"})
+            boundary = ctype.split("boundary=")[-1].strip().strip('"')
+            raw = self.rfile.read(length)
+            parts = raw.split(("--" + boundary).encode())
+            filename, payload = None, None
+            for part in parts:
+                if b'name="image"' in part or b'name="audio"' in part:
+                    head, _, rest = part.partition(b"\r\n\r\n")
+                    m = re.search(rb'filename="([^"]+)"', head)
+                    if m:
+                        filename = m.group(1).decode("utf-8", "ignore")
+                        payload = rest.rstrip(b"\r\n")
+                    break
+            if not filename or payload is None:
+                return self._send(400, {"ok": False, "error": "未找到音频文件"})
+            ext = os.path.splitext(filename)[1].lower()
+            if ext not in ALLOWED_AUDIO_EXT:
+                return self._send(400, {"ok": False, "error": "仅支持 mp3 / m4a 格式"})
+            if len(payload) > MAX_AUDIO_BYTES:
+                return self._send(400, {"ok": False, "error": "音频超过 30MB 限制"})
+            token = uuid.uuid4().hex[:8]
+            local_name = safe_audio_name(filename, token)
+            local_path = os.path.join(REFERENCE_DIR, local_name)
+            with open(local_path, "wb") as f:
+                f.write(payload)
+            comfy_name, subfolder, via_api = upload_audio_to_comfy(local_path, local_name)
+            meta = {"comfy_name": comfy_name, "subfolder": subfolder,
+                    "uploaded_at": datetime.now().isoformat(timespec="seconds"),
+                    "original": filename, "via_api": via_api}
+            save_json(local_path + ".json", meta)
+            return self._send(200, {"ok": True, "local": local_name,
+                                     "comfy_name": comfy_name, "subfolder": subfolder,
+                                     "size": len(payload)})
+
         raw = self.rfile.read(length) if length else b"{}"
         try:
             body = json.loads(raw.decode("utf-8")) if raw else {}
@@ -383,6 +538,7 @@ class Handler(BaseHTTPRequestHandler):
                     "id": did, "name": body.get("name") or "未命名草稿",
                     "mode": body.get("mode", "create"), "style": body.get("style", ""),
                     "lyrics": body.get("lyrics", ""), "params": body.get("params", {}),
+                    "vocal": body.get("vocal", []),
                     "updated_at": datetime.now().isoformat(timespec="seconds"),
                 }
                 save_json(os.path.join(DRAFTS_DIR, did + ".json"), draft)
@@ -400,6 +556,18 @@ class Handler(BaseHTTPRequestHandler):
                 idx = drafts_index()
                 idx["drafts"] = [d for d in idx["drafts"] if d["id"] != did]
                 save_json(os.path.join(DRAFTS_DIR, "index.json"), idx)
+                return self._send(200, {"ok": True})
+
+            if path == "/api/reference/delete":
+                name = body.get("name", "")
+                if not name or os.path.basename(name) != name:
+                    return self._send(400, {"ok": False, "error": "非法文件名"})
+                p = os.path.join(REFERENCE_DIR, name)
+                if os.path.exists(p):
+                    os.remove(p)
+                mp = p + ".json"
+                if os.path.exists(mp):
+                    os.remove(mp)
                 return self._send(200, {"ok": True})
 
             if path == "/api/generate":
@@ -424,6 +592,9 @@ class Handler(BaseHTTPRequestHandler):
                     "model": model, "mode": body.get("mode", "create"),
                     "title": body.get("title") or (body.get("style", "")[:24] or "未命名作品"),
                     "style": body.get("style", ""), "lyrics": body.get("lyrics", ""),
+                    "vocal": body.get("vocal", []),
+                    "reference_audio": body.get("reference_audio") or None,
+                    "reference_name": body.get("reference_name") or None,
                     "params": {k: body.get(k) for k in ("duration", "seed", "bpm", "keyscale",
                                                         "timesignature", "language", "mode") if k in body},
                     "analysis": body.get("analysis"), "outputs": [],
