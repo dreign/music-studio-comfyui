@@ -613,10 +613,14 @@ function switchMode(mode){
   state.mode = mode;
   const isSfx = mode==="sfx";
   const isEditor = mode==="editor";
+  const isTools = mode==="tools";
   document.body.classList.toggle("sfx-mode", isSfx);
   document.body.classList.toggle("editor-mode", isEditor);
+  document.body.classList.toggle("tools-mode", isTools);
   if(isEditor && window.MSEditor) window.MSEditor.open();
   if(!isEditor && window.MSEditor && window.MSEditor.state && window.MSEditor.state.visible) window.MSEditor.close();
+  if(isTools && window.MSTools) window.MSTools.open();
+  if(!isTools && window.MSTools) window.MSTools.close();
   $$(".mode-btn").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));
   $("#imitatePanel").style.display = mode==="imitate"?"block":"none";
   $("#applyAnalyzedStyle").style.display = mode==="imitate"?"inline":"none";
@@ -1234,12 +1238,13 @@ function updateDetailLyric(t, doScroll){
 let detailAsrBusy=false;
 function detailLrcNoteHtml(d){
   const src=(d && d.lrc && d.lrc.source) || "";
+  const vs=!!(d && d.lrc && d.lrc.vocal_sep);
   let s;
   if(src==="asr"){
     const a=(d.lrc.align&&d.lrc.align.asr)||{};
-    s=`语音识别（ASR）词级对齐${a.matched?` · ${a.matched}/${a.total} 句直接匹配，其余插值`:""}`;
+    s=`${vs?"人声分离 + ":""}语音识别（ASR）词级对齐${a.matched?` · ${a.matched}/${a.total} 句直接匹配，其余插值`:""}`;
   }else if(src==="light"){
-    s="音频人声能量轻量对齐（自动跳过前奏 / 长间奏 / 尾奏）";
+    s=`${vs?"人声分离后":""}人声能量轻量对齐（自动跳过前奏 / 长间奏 / 尾奏）`;
   }else if(src==="timestamps"){
     s="歌词显式段落时间标记（非音频检测）";
   }else{
@@ -1297,17 +1302,25 @@ function detailLyListHtml(lines){
 }
 async function refineDetailLrc(){
   if(detailAsrBusy || !detailRecord || !detailRecord.id) return;
-  const btn=$("#detailAsrBtn"), msg=$("#detailAsrMsg");
+  const btn=$("#detailAsrBtn"), msg=$("#detailAsrMsg"), sel=$("#detailRefineSel");
   if(!btn) return;
+  const method=(sel && sel.value) || "asr";
+  const busyMsg={
+    asr:"正在用语音识别对齐歌词时间戳（首次约 1 分钟）…",
+    asr_stem:"正在分离人声（Demucs）并做语音识别对齐（首次约 1–2 分钟）…",
+    vocal:"正在分离人声（Demucs）后对齐歌词时间轴（首次约 10–30 秒）…",
+    light:"正在检测人声活动段并对齐歌词时间轴…"
+  }[method] || "正在精修歌词时间轴…";
   detailAsrBusy=true;
   btn.disabled=true;
+  if(sel) sel.disabled=true;
   const oldTxt=btn.textContent;
-  btn.textContent="◌ ASR 精修中…";
-  if(msg){ msg.className="detail-side-status busy"; msg.textContent="正在用语音识别对齐歌词时间戳（首次使用需下载识别模型，约 1–2 分钟）…"; }
+  btn.textContent="◌ 精修中…";
+  if(msg){ msg.className="detail-side-status busy"; msg.textContent=busyMsg; }
   try{
     const r=await fetch(API+"/api/history/lrc/refine",{
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({id:detailRecord.id, method:"asr"})
+      body:JSON.stringify({id:detailRecord.id, method})
     }).then(x=>x.json());
     if(!r.ok) throw new Error(r.error||"精修失败");
     const lines=parseDetailLrc(r.lrc||"");
@@ -1318,7 +1331,7 @@ async function refineDetailLrc(){
       const newList=tmp.firstElementChild;
       if(list && newList) list.replaceWith(newList);
       detailLy.lines=lines;
-      if(detailRecord) detailRecord.lrc=r.meta||{source:r.source,align:r.align};
+      if(detailRecord) detailRecord.lrc=r.meta||{source:r.source,align:r.align,vocal_sep:r.vocal_sep};
       bindDetailLyList();
       const noteEl=$("#detailLrcNote");
       if(noteEl) noteEl.textContent="播放时歌词自动高亮并滚动 · "+detailLrcNoteHtml(detailRecord)+" · 点击任意行跳转进度";
@@ -1331,17 +1344,25 @@ async function refineDetailLrc(){
       if(msg){ msg.className="detail-side-status warn"; msg.textContent="⚠ "+r.warning; }
       toast(r.warning,"error");
     }else{
-      const aa=(r.align&&r.align.asr)||{};
-      const tip=`✓ 已按语音识别对齐（${aa.matched||0}/${aa.total||lines.length} 句直接匹配）`;
+      const aa=(r.align&&r.align.asr)||{}, ll=(r.align&&r.align.light)||{};
+      let tip;
+      if(r.source==="asr"){
+        tip=`✓ ${r.vocal_sep?"人声分离 + ":""}语音识别对齐（${aa.matched||0}/${aa.total||lines.length} 句直接匹配）`;
+      }else if(r.source==="light"){
+        tip=`✓ ${r.vocal_sep?"人声分离后":""}能量对齐（${ll.segments||"?"} 个发声段）`;
+      }else{
+        tip="✓ 已重新生成歌词时间轴（"+detailLrcNoteHtml(detailRecord)+"）";
+      }
       if(msg){ msg.className="detail-side-status ok"; msg.textContent=tip; }
-      toast("歌词时间轴 ASR 精修完成","success");
+      toast("歌词时间轴已更新："+detailLrcNoteHtml(detailRecord),"success");
     }
   }catch(e){
     if(msg){ msg.className="detail-side-status err"; msg.textContent="✗ "+(e.message||"精修失败"); }
-    toast("ASR 精修失败："+(e.message||""),"error");
+    toast("精修失败："+(e.message||""),"error");
   }finally{
     detailAsrBusy=false;
     btn.disabled=false;
+    if(sel) sel.disabled=false;
     btn.textContent=oldTxt;
   }
 }
@@ -1376,7 +1397,15 @@ function renderDetail(d, filled, lrcText){
         <div class="detail-side-sub"${lyLines.length?" id=\"detailLrcNote\"":""}>${lyLines.length?`播放时歌词自动高亮并滚动 · ${escapeHtml(detailLrcNoteHtml(d))} · 点击任意行跳转进度`:"该作品暂无 LRC 时间轴，以下为歌词原文"}</div>
         ${lyLines.length?`<div class="detail-side-actions">
           <a class="btn-outline accent" href="/api/history/lrc?id=${encodeURIComponent(d.id)}" download>↓ 下载 .lrc</a>
-          <button class="btn-outline accent" id="detailAsrBtn" title="用语音识别（faster-whisper）识别歌声词级时间戳来精修歌词时间轴；识别不准时自动回退">✨ ASR 精修</button>
+          <button class="btn-outline accent" id="detailAsrBtn" title="按所选方式重新对齐歌词时间轴；失败会自动降级">✨ 精修时间轴</button>
+        </div>
+        <div class="detail-refine-row">
+          <select class="detail-refine-sel" id="detailRefineSel" title="选择时间轴精修方式">
+            <option value="asr">语音识别 ASR（推荐，约 1 分钟）</option>
+            <option value="asr_stem">人声分离 + ASR（对人声轨识别，较慢）</option>
+            <option value="vocal">人声分离 + 能量对齐（较快）</option>
+            <option value="light">轻量能量对齐（最快）</option>
+          </select>
         </div>
         <div class="detail-side-status" id="detailAsrMsg"></div>`:""}
       </div>
@@ -1559,5 +1588,12 @@ function bind(){
   const hashEd = location.hash.match(/^#editor/);
   if(hashEd){
     setTimeout(()=>switchMode("editor"), 250);
+  }
+  const hashTools = location.hash.match(/^#tools(?:\/(m4a|lrc))?$/);
+  if(hashTools){
+    setTimeout(()=>{
+      switchMode("tools");
+      if(hashTools[1] && window.MSTools && window.MSTools.showTab) window.MSTools.showTab(hashTools[1]);
+    }, 250);
   }
 })();

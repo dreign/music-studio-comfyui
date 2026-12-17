@@ -1315,7 +1315,7 @@ function fetchLyrics(sid){
       if(!r.ok) throw new Error(r.error || "读取歌词失败");
       lyCache[sid] = {
         status: "ready", has_lyrics: !!r.has_lyrics, lines: Array.isArray(r.lines) ? r.lines : [],
-        title: r.title || "", source: r.source || "", reason: r.reason || "",
+        title: r.title || "", source: r.source || "", vocal_sep: !!r.vocal_sep, reason: r.reason || "",
       };
     })
     .catch(e => {
@@ -1382,11 +1382,13 @@ function renderLyricsPanel(){
   const loading = Object.values(lyCache).some(x => x && x.status === "loading");
   let sub = "";
   if(lines.length){
-    const srcs = lyricClips().map(x => (lyCache[x.clip.sid] || {}).source).filter(Boolean);
+    const infos = lyricClips().map(x => lyCache[x.clip.sid] || {});
+    const srcs = infos.map(i => i.source).filter(Boolean);
+    const anyStem = infos.some(i => i.vocal_sep);
     let srcLbl;
-    if(srcs.length && srcs.every(s => s === "asr")) srcLbl = "ASR 词级对齐（未匹配句插值）";
+    if(srcs.length && srcs.every(s => s === "asr")) srcLbl = (anyStem ? "人声分离 + " : "") + "ASR 词级对齐（未匹配句插值）";
     else if(srcs.includes("asr")) srcLbl = "ASR / 其他时间轴混合";
-    else if(srcs.length && srcs.every(s => s === "light")) srcLbl = "音频人声能量轻量对齐";
+    else if(srcs.length && srcs.every(s => s === "light")) srcLbl = (anyStem ? "人声分离后 " : "") + "音频人声能量轻量对齐";
     else if(srcs.includes("light")) srcLbl = "音频对齐 / 估算混合";
     else if(srcs.length && srcs.every(s => s === "timestamps")) srcLbl = "歌词段落时间标记";
     else srcLbl = "按段落 / 句长估算";

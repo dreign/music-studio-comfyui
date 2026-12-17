@@ -176,6 +176,94 @@ def separate_stems(path, total):
     return {"stems": stems, "mix": mix_mono, "start": start, "seconds": sec, "device": used_dev}
 
 
+def extract_vocal_stem(path, out_path):
+    """整首歌 Demucs 人声分轨（与 separate_stems 共用本机缓存的 htdemucs 模型），
+    输出 44.1kHz 立体声 wav，供 LRC 人声分离对齐 / ASR 转写复用。"""
+    import time as _time
+    t0 = _time.time()
+    try:
+        import torch
+        import soundfile as sf
+        from demucs.pretrained import get_model
+        from demucs.apply import apply_model
+    except Exception as e:
+        return {"ok": False, "error": "缺少 torch / demucs / soundfile：%s" % e}
+    # 解码整首歌（ffmpeg → f32le 立体声 44.1k），与风格分析使用同一解码链路
+    try:
+        dec = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", path, "-ac", "2", "-ar", "44100", "-f", "f32le", "pipe:1"],
+            capture_output=True, timeout=300)
+    except Exception as e:
+        return {"ok": False, "error": "ffmpeg 解码失败：%s" % e}
+    if dec.returncode != 0 or not dec.stdout:
+        return {"ok": False, "error": "ffmpeg 解码失败：" + (dec.stderr or b"").decode("utf-8", "ignore")[-200:]}
+    raw = dec.stdout[: len(dec.stdout) // 8 * 8]
+    x = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2).T.copy()
+    dur = x.shape[1] / 44100.0
+    if dur < 1.0:
+        return {"ok": False, "error": "音频过短（不足 1 秒）"}
+    # GPU 优先，显存被其它任务占用时回落 CPU（与 separate_stems 同一策略）
+    use_cuda = bool(torch.cuda.is_available())
+    if use_cuda:
+        try:
+            free, _total = torch.cuda.mem_get_info()
+            if free < 3.5 * 1024 ** 3:
+                use_cuda = False
+        except Exception:
+            pass
+    try:
+        model = get_model("htdemucs")
+        model.eval()
+    except Exception as e:
+        return {"ok": False, "error": "加载 Demucs 模型失败：%s" % e}
+    wav = torch.from_numpy(np.ascontiguousarray(x))
+    ref = wav.mean(0)
+    w = (wav - ref.mean()) / (ref.std() + 1e-8)
+
+    def _run(device, shifts):
+        model.to(device)
+        with torch.no_grad():
+            res = apply_model(model, w[None].to(device), shifts=shifts, split=True,
+                              overlap=0.25, progress=False)[0]
+        return res.detach().cpu().numpy()
+
+    res_out = None
+    used_dev = None
+    # GPU 用 shifts=1（两遍轻微平移平均，人声更干净）；CPU 用 shifts=0 控制耗时
+    if use_cuda:
+        try:
+            res_out = _run("cuda", 1)
+            used_dev = "cuda"
+        except Exception:
+            res_out = None
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+    if res_out is None:
+        try:
+            res_out = _run("cpu", 0)
+            used_dev = "cpu"
+        except Exception as e:
+            return {"ok": False, "error": "Demucs 人声分离失败（显存不足或运行库缺失）：%s" % e}
+    if res_out is None:
+        return {"ok": False, "error": "Demucs 人声分离失败（显存不足或运行库缺失）"}
+    try:
+        idx = list(model.sources).index("vocals")
+    except Exception:
+        idx = 3
+    voc = res_out[idx]  # (2, n)
+    try:
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        tmp_path = out_path + ".tmp.wav"
+        sf.write(tmp_path, voc.T, 44100, subtype="PCM_16")
+        os.replace(tmp_path, out_path)
+    except Exception as e:
+        return {"ok": False, "error": "写出人声轨失败：%s" % e}
+    return {"ok": True, "device": used_dev, "seconds": round(_time.time() - t0, 1),
+            "duration": round(dur, 2), "out": out_path}
+
+
 # ----------------------------------------------------------------------------
 # 调性 / 五声
 # ----------------------------------------------------------------------------
@@ -1324,6 +1412,17 @@ def analyze(path, original_name=""):
 
 
 if __name__ == "__main__":
+    # 复用本脚本环境做整首歌人声分离（供 LRC 对齐使用）：
+    #   python audio_analyzer.py --vocal-stem <输入音频> <输出人声 wav>
+    if len(sys.argv) >= 4 and sys.argv[1] == "--vocal-stem":
+        in_p, out_p = sys.argv[2], sys.argv[3]
+        if not os.path.exists(in_p):
+            die("音频文件不存在")
+        try:
+            print(json.dumps(extract_vocal_stem(in_p, out_p), ensure_ascii=False))
+        except Exception as e:
+            die(str(e))
+        sys.exit(0)
     if len(sys.argv) < 2:
         die("缺少音频文件路径")
     audio_path = sys.argv[1]

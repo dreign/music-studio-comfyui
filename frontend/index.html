@@ -27,6 +27,7 @@
     <button class="mode-btn" data-mode="imitate">◇ 仿写模式</button>
     <button class="mode-btn" data-mode="sfx">◉ 配音模式</button>
     <button class="mode-btn" data-mode="editor">✂ 混音编辑</button>
+    <button class="mode-btn" data-mode="tools">⚒ 工具箱</button>
   </div>
   <div class="top-status">
     <div class="status-chip" id="comfyStatus"><span class="dot"></span><span class="label">检测 ComfyUI…</span></div>
@@ -158,6 +159,104 @@
         <div class="sfx-history-head"><span>最近配音</span><span class="sfx-history-sub">点击可重新查看已生成的结果与选用</span></div>
         <div class="sfx-history" id="sfxHistory"><span class="sfx-history-empty">暂无配音记录</span></div>
       </div>
+    </div>
+
+    <!-- 工具箱（m4a 转 mp3 / 独立 LRC 工具） -->
+    <div class="tools-panel" id="toolsPanel">
+      <div class="tools-hero">
+        <div>
+          <h2>音频工具箱</h2>
+          <p class="tools-sub">本地处理，不上传云端 · m4a 转 mp3 与独立 LRC 歌词时间轴生成</p>
+        </div>
+        <div class="tools-tabs" id="toolsTabs">
+          <button class="tools-tab active" data-tool="m4a">⇄ M4A 转 MP3</button>
+          <button class="tools-tab" data-tool="lrc">♪ 独立 LRC 工具</button>
+        </div>
+      </div>
+
+      <!-- 工具一：M4A 转 MP3 -->
+      <section class="tool-card" id="toolM4a">
+        <div class="tool-card-head">
+          <div>
+            <h3>M4A → MP3 转换</h3>
+            <p class="tool-desc">支持 m4a / mp4 / aac / wav / flac / ogg / mp3，批量转换后逐个试听与下载；本机 ffmpeg（libmp3lame）编码，文件不上传云端。</p>
+          </div>
+          <span class="tool-badge">最高 320 kbps</span>
+        </div>
+        <div class="tool-drop" id="m4aDrop">
+          <div class="tool-drop-ico">⇄</div>
+          <div class="tool-drop-txt">把 m4a 等音频拖到这里，或 <button class="tool-link" id="m4aPick" type="button">选择文件</button></div>
+          <div class="tool-drop-tip">可多选 · 单个文件 ≤ 200 MB</div>
+          <input type="file" id="m4aInput" accept=".m4a,.mp4,.aac,.mp3,.wav,.flac,.ogg,.opus,audio/*" multiple style="display:none">
+        </div>
+        <div class="tool-row">
+          <label class="tool-field"><span>输出码率</span>
+            <select id="m4aBitrate">
+              <option value="128">128 kbps · 体积小</option>
+              <option value="192">192 kbps · 均衡</option>
+              <option value="256">256 kbps · 高音质</option>
+              <option value="320" selected>320 kbps · 最高音质</option>
+            </select>
+          </label>
+          <button class="btn-primary tool-run" id="m4aRun" disabled><span>⇄</span> 开始转换</button>
+          <button class="btn-ghost" id="m4aClear" disabled>清空列表</button>
+          <span class="tool-row-tip" id="m4aSummary"></span>
+        </div>
+        <div class="tool-queue" id="m4aQueue"><div class="tool-empty">还没有待转换的文件</div></div>
+      </section>
+
+      <!-- 工具二：独立 LRC 工具 -->
+      <section class="tool-card" id="toolLrc" style="display:none">
+        <div class="tool-card-head">
+          <div>
+            <h3>独立 LRC 歌词时间轴工具</h3>
+            <p class="tool-desc">上传 mp3 / m4a 等音频，粘贴 txt 歌词（自动过滤 [Verse] 等段落标记与（说明）提示文字），生成带时间戳的 .lrc。</p>
+          </div>
+          <span class="tool-badge">4 种对齐方式</span>
+        </div>
+        <div class="tool-lrc-grid">
+          <div class="tool-lrc-col">
+            <div class="tool-subhead">① 上传音频</div>
+            <div class="tool-drop slim" id="lrcDrop">
+              <div class="tool-drop-txt"><span id="lrcDropTxt">把 mp3 / m4a 拖到这里，或</span> <button class="tool-link" id="lrcPick" type="button">选择音频</button></div>
+              <div class="tool-drop-tip">mp3 / m4a / wav / flac / ogg / aac / opus · 单个文件 ≤ 200 MB</div>
+              <input type="file" id="lrcFile" accept=".mp3,.m4a,.wav,.flac,.ogg,.aac,.opus,audio/*" style="display:none">
+            </div>
+            <div class="tool-audio-box" id="lrcAudioBox" style="display:none">
+              <div class="tool-audio-info">
+                <span class="tool-audio-name" id="lrcAudioName"></span>
+                <span class="tool-audio-meta" id="lrcAudioMeta"></span>
+                <button class="btn-ghost tool-mini" id="lrcReplace" type="button">更换音频</button>
+              </div>
+              <audio id="lrcAudio" controls preload="metadata"></audio>
+            </div>
+
+            <div class="tool-subhead">② 粘贴歌词 <span class="tool-sub-tip" id="lrcFilterTip"></span></div>
+            <textarea id="lrcLyrics" class="tool-lyrics" spellcheck="false" placeholder="把 txt 歌词粘贴到这里，例如：&#10;&#10;[Verse 1]&#10;灯被掐灭 名字被改&#10;（冷硬女声 Rap，切分推进）&#10;[Chorus]&#10;压不住的 才叫神格拉姆"></textarea>
+            <div class="tool-lyric-stats" id="lrcStats">0 行有效歌词</div>
+          </div>
+          <div class="tool-lrc-col tool-lrc-right">
+            <div class="tool-subhead">③ 生成与预览</div>
+            <div class="tool-form-grid">
+              <label class="tool-field"><span>歌名（可选）</span><input type="text" id="lrcTitle" maxlength="60" placeholder="默认取音频文件名"></label>
+              <label class="tool-field"><span>作者 / 歌手（可选）</span><input type="text" id="lrcArtist" maxlength="60" placeholder="写入 LRC [ar:]"></label>
+              <label class="tool-field tool-field-wide"><span>对齐方式</span>
+                <select id="lrcMethod">
+                  <option value="light">轻量能量对齐 · 最快（约 1 秒，适合先看整体）</option>
+                  <option value="vocal">人声分离 + 能量对齐（复用 Demucs，人声轨更干净，首次约 10–30 秒）</option>
+                  <option value="asr">语音识别 ASR 词级对齐 · 推荐（首次约 1 分钟）</option>
+                  <option value="asr_stem">人声分离 + ASR 词级对齐（对人声轨做识别，较慢）</option>
+                </select>
+              </label>
+            </div>
+            <div class="tool-actions">
+              <button class="btn-primary tool-run" id="lrcBuildBtn" disabled><span>♪</span> 生成 LRC</button>
+              <span class="tool-status" id="lrcStatus"></span>
+            </div>
+            <div class="tool-lrc-result" id="lrcResult" style="display:none"></div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- 风格 / 提示词（移到歌词上方） -->
@@ -474,5 +573,6 @@
 
 <script src="/editor.js"></script>
 <script src="/app.js"></script>
+<script src="/tools.js"></script>
 </body>
 </html>

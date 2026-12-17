@@ -27,11 +27,13 @@ import threading
 import unicodedata
 
 import lrc as lrc_lib
+import pyenv
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(ROOT, "data", "editor", "cache")
 WHISPER_DIR = os.path.join(ROOT, "data", "models", "whisper")
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
+ANALYZER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audio_analyzer.py")
 
 _SR = 8000
 _WIN = 0.04
@@ -91,11 +93,89 @@ def _cache_write(name, obj):
         pass
 
 
+# ==================== Demucs 人声分离（复用风格分析模型与环境） ====================
+_STEM = {"lock": threading.Lock(), "errors": {}}
+
+
+def demucs_available():
+    """是否具备人声分离条件（与风格分析共用带 librosa/demucs 的 ComfyUI Python）"""
+    try:
+        return bool(pyenv.find_analyzer_python())
+    except Exception:
+        return False
+
+
+def _stem_error(audio_path):
+    return _STEM["errors"].get(os.path.abspath(str(audio_path or ""))) or ""
+
+
+def stem_path_for(audio_path):
+    return os.path.join(CACHE_DIR, "vocals_%s.wav" % _file_key(audio_path, "htdemucs_v1"))
+
+
+def separate_vocal(audio_path, timeout=900):
+    """整首歌人声分离：调用 audio_analyzer.py --vocal-stem（同一 ComfyUI Python + htdemucs 模型），
+    结果缓存为 data/editor/cache/vocals_<key>.wav；成功返回路径，失败返回 None（错误可用 _stem_error 取）。"""
+    if not audio_path or not os.path.isfile(audio_path):
+        _STEM["errors"][os.path.abspath(str(audio_path or ""))] = "音频文件不存在"
+        return None
+    key = os.path.abspath(audio_path)
+    out = stem_path_for(audio_path)
+    if os.path.isfile(out) and os.path.getsize(out) > 4000:
+        return out
+    py = pyenv.find_analyzer_python()
+    if not py:
+        _STEM["errors"][key] = "未找到带 demucs 的 Python 环境"
+        return None
+    with _STEM["lock"]:
+        if os.path.isfile(out) and os.path.getsize(out) > 4000:
+            return out
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["HF_HUB_OFFLINE"] = "1"
+        env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        env["TRANSFORMERS_OFFLINE"] = "1"
+        kwargs = {"creationflags": 0x08000000} if os.name == "nt" else {}
+        tmp_out = out + ".tmp.wav"
+        try:
+            if os.path.exists(tmp_out):
+                os.remove(tmp_out)
+            p = subprocess.run([py, ANALYZER_SCRIPT, "--vocal-stem", audio_path, tmp_out],
+                               capture_output=True, timeout=timeout, env=env, **kwargs)
+            lines = [ln for ln in (p.stdout or b"").decode("utf-8", "ignore").splitlines() if ln.strip()]
+            res = None
+            for ln in reversed(lines):
+                if ln.lstrip().startswith("{"):
+                    try:
+                        res = json.loads(ln)
+                        break
+                    except Exception:
+                        continue
+            if res and res.get("ok") and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 4000:
+                os.replace(tmp_out, out)
+                _STEM["errors"].pop(key, None)
+                return out
+            err = (res or {}).get("error") or ((p.stderr or b"").decode("utf-8", "ignore").strip()[-200:]) or ("退出码 %s" % p.returncode)
+            _STEM["errors"][key] = str(err)[:200]
+        except Exception as e:
+            _STEM["errors"][key] = "人声分离超时或异常：%s" % str(e)[:150]
+        finally:
+            try:
+                if os.path.exists(tmp_out):
+                    os.remove(tmp_out)
+            except Exception:
+                pass
+    return None
+
+
 # ==================== A. 轻量音频对齐 ====================
-def _decode_vocal_band(audio_path):
-    """解码为 8kHz 立体声 s16le（180–3500Hz 带通），返回 array('h')；失败返回 None"""
+def _decode_vocal_band(audio_path, stem=False):
+    """解码为 8kHz 立体声 s16le；原混音取 180–3500Hz 人声频段，人声分轨取 100Hz 高通。
+    返回 array('h')；失败返回 None"""
+    af = "highpass=f=100" if stem else "highpass=f=180,lowpass=f=3500"
     cmd = [FFMPEG, "-v", "error", "-i", audio_path,
-           "-af", "highpass=f=180,lowpass=f=3500", "-ac", "2", "-ar", str(_SR),
+           "-af", af, "-ac", "2", "-ar", str(_SR),
            "-f", "s16le", "pipe:1"]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=180)
@@ -111,15 +191,17 @@ def _decode_vocal_band(audio_path):
     return arr
 
 
-def vocal_segments(audio_path, duration=0.0):
-    """检测人声活动段。返回 {segments:[[s,e]...], active_ratio, duration}"""
+def vocal_segments(audio_path, duration=0.0, stem=False):
+    """检测人声活动段。返回 {segments:[[s,e]...], active_ratio, duration, stem}
+    stem=True 时 audio_path 为人声分轨 wav（能量更干净）。"""
     if not audio_path or not os.path.isfile(audio_path):
         return {"segments": [], "active_ratio": 0.0, "duration": 0.0, "error": "音频文件不存在"}
-    cname = "align_" + _file_key(audio_path, "v1") + ".json"
+    cname = ("align_stem_" if stem else "align_") + _file_key(audio_path, "v1") + ".json"
     cached = _cache_read(cname)
     if cached and cached.get("segments"):
+        cached["stem"] = bool(stem)
         return cached
-    arr = _decode_vocal_band(audio_path)
+    arr = _decode_vocal_band(audio_path, stem=stem)
     if arr is None:
         return {"segments": [], "active_ratio": 0.0, "duration": 0.0, "error": "音频解码失败"}
     n = len(arr) // 2
@@ -168,20 +250,33 @@ def vocal_segments(audio_path, duration=0.0):
     segs = [[round(s, 2), round(min(e, dur), 2)] for s, e in merged if e - s >= 0.30 and s < dur]
     active_sum = sum(e - s for s, e in segs)
     out = {"segments": segs, "active_ratio": round(active_sum / max(dur, 0.01), 3),
-           "duration": round(dur, 2), "threshold_db": round(th_v, 1)}
+           "duration": round(dur, 2), "threshold_db": round(th_v, 1), "stem": bool(stem)}
     _cache_write(cname, out)
     return out
 
 
-def align_light(lines, duration=0.0, audio_path=None):
-    """A. 把歌词行对齐到人声活动段。成功返回 (out_lines, info)，失败返回 (None, info)"""
+def align_light(lines, duration=0.0, audio_path=None, stem=False):
+    """A. 把歌词行对齐到人声活动段。stem=True 时先做 Demucs 人声分离（失败回退原混音）。
+    成功返回 (out_lines, info)，失败返回 (None, info)"""
     lines = [dict(l) for l in (lines or []) if str(l.get("text") or "").strip()]
     if not lines:
         return None, {"method": "light", "error": "没有歌词行"}
-    seg = vocal_segments(audio_path, duration)
+    stem_used = False
+    stem_err = ""
+    seg_src = audio_path
+    if stem and audio_path:
+        sp = separate_vocal(audio_path)
+        if sp:
+            seg_src, stem_used = sp, True
+        else:
+            stem_err = _stem_error(audio_path) or "人声分离失败"
+    seg = vocal_segments(seg_src, duration, stem=stem_used)
     segs = seg.get("segments") or []
     dur = float(duration or seg.get("duration") or 0.0)
-    info = {"method": "light", "segments": len(segs), "active_ratio": seg.get("active_ratio", 0.0)}
+    info = {"method": "light", "segments": len(segs), "active_ratio": seg.get("active_ratio", 0.0),
+            "stem": stem_used}
+    if stem_err:
+        info["stem_error"] = stem_err
     if len(segs) < 2 or seg.get("active_ratio", 0.0) < 0.15:
         info["error"] = "未检测到足够的发声区间"
         return None, info
@@ -450,8 +545,9 @@ def _distribute_unmatched(lines, fixed, weights, dur):
     return ts
 
 
-def align_asr(lines, duration=0.0, audio_path=None, model_size=None):
-    """B. faster-whisper 词级时间戳对齐。返回 (out_lines, info)，失败返回 (None, info)"""
+def align_asr(lines, duration=0.0, audio_path=None, model_size=None, stem=False):
+    """B. faster-whisper 词级时间戳对齐。stem=True 时先做 Demucs 人声分离，
+    用干净人声轨转写（失败回退原混音）。返回 (out_lines, info)，失败返回 (None, info)"""
     import difflib
     lines = [dict(l) for l in (lines or []) if str(l.get("text") or "").strip()]
     if not lines:
@@ -461,10 +557,17 @@ def align_asr(lines, duration=0.0, audio_path=None, model_size=None):
     if not asr_available():
         return None, {"method": "asr", "error": "未安装 faster-whisper，请先执行 pip install faster-whisper"}
     size = model_size or os.environ.get("MS_ASR_MODEL") or "small"
+    src, stem_used, stem_err = audio_path, False, ""
+    if stem:
+        sp = separate_vocal(audio_path)
+        if sp:
+            src, stem_used = sp, True
+        else:
+            stem_err = _stem_error(audio_path) or "人声分离失败"
     try:
-        data = _transcribe(audio_path, size)
+        data = _transcribe(src, size)
     except Exception as e:
-        return None, {"method": "asr", "error": "语音识别失败：%s" % e}
+        return None, {"method": "asr", "error": "语音识别失败：%s" % e, "stem": stem_used}
     words = data.get("words") or []
     # 识别字符流：[(char, start, end)]
     rec_chars = []
@@ -477,7 +580,7 @@ def align_asr(lines, duration=0.0, audio_path=None, model_size=None):
         for k, ch in enumerate(cs):
             rec_chars.append((ch, st + (en - st) * (k / float(m)), st + (en - st) * ((k + 1) / float(m))))
     if len(rec_chars) < 8:
-        return None, {"method": "asr", "error": "歌声识别结果过少（可能是纯器乐或人声过弱）", "model": size}
+        return None, {"method": "asr", "error": "歌声识别结果过少（可能是纯器乐或人声过弱）", "model": size, "stem": stem_used}
     rec_str = "".join(c[0] for c in rec_chars)
     # 歌词字符流
     lyr_chars = []
@@ -487,7 +590,7 @@ def align_asr(lines, duration=0.0, audio_path=None, model_size=None):
         spans.append((len(lyr_chars), len(lyr_chars) + len(cs), len(cs)))
         lyr_chars.extend(cs)
     if not lyr_chars:
-        return None, {"method": "asr", "error": "歌词没有可匹配的文字", "model": size}
+        return None, {"method": "asr", "error": "歌词没有可匹配的文字", "model": size, "stem": stem_used}
     lyr_str = "".join(lyr_chars)
     sm = difflib.SequenceMatcher(None, lyr_str, rec_str, autojunk=False)
     mapping = [None] * len(lyr_str)
@@ -520,8 +623,10 @@ def align_asr(lines, duration=0.0, audio_path=None, model_size=None):
         "method": "asr", "model": size, "language": data.get("language") or "",
         "matched": len(fixed), "total": n,
         "char_coverage": round(matched_chars / float(len(lyr_str) or 1), 3),
-        "words": len(words),
+        "words": len(words), "stem": stem_used,
     }
+    if stem_err:
+        info["stem_error"] = stem_err
     if len(fixed) < max(2, int(n * 0.25)):
         info["error"] = "歌声与歌词匹配率过低（%d/%d 句），可能识别不准或语言不匹配" % (len(fixed), n)
         return None, info
@@ -540,3 +645,46 @@ def align_asr(lines, duration=0.0, audio_path=None, model_size=None):
         out.append(l)
     info["fixed"] = len(fixed)
     return out, info
+
+
+ALIGN_METHODS = ("light", "vocal", "asr", "asr_stem")
+
+
+def align_with_method(lines, duration=0.0, audio_path=None, method="light", model_size=None):
+    """统一对齐入口（历史记录精修 / 独立 LRC 工具共用）
+    method:
+      light    原混音人声能量轻量对齐（最快）
+      vocal    Demucs 人声分离后，在人声轨上做能量对齐
+      asr      faster-whisper 在原混音上词级识别对齐
+      asr_stem Demucs 人声分离后，对干净人声轨做 ASR 词级对齐（最准）
+    返回 (lines, source, align_info, warnings)；source: "asr" | "light" | ""
+    任何一步失败都会自动沿 asr_stem → asr(混音) → light 降级，并记录 warnings。"""
+    method = method if method in ALIGN_METHODS else "light"
+    want_asr = method in ("asr", "asr_stem")
+    want_stem = method in ("vocal", "asr_stem")
+    info = {"method": method, "stem": False}
+    warnings = []
+    stem_ok = False
+    if want_stem:
+        if audio_path and os.path.isfile(audio_path):
+            sp = separate_vocal(audio_path)
+            if sp:
+                stem_ok = True
+                info["stem"] = True
+            else:
+                err = _stem_error(audio_path) or "不可用"
+                warnings.append("人声分离未成功（%s），已改用原混音对齐" % err)
+        else:
+            warnings.append("缺少音频文件，无法做原混音对齐")
+    if want_asr:
+        res, ai = align_asr(lines, duration, audio_path, model_size=model_size, stem=stem_ok)
+        info["asr"] = ai
+        if res:
+            return res, "asr", info, warnings
+        warnings.append("语音识别对齐未成功" + ("：" + str(ai.get("error")) if ai.get("error") else "") + "，已改用人声能量对齐")
+    res, ai = align_light(lines, duration, audio_path, stem=stem_ok)
+    info["light"] = ai
+    if res:
+        return res, "light", info, warnings
+    warnings.append("音频人声能量对齐未成功" + ("：" + str(ai.get("error")) if ai.get("error") else ""))
+    return None, "", info, warnings

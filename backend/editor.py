@@ -492,8 +492,11 @@ def _write_record_lrc(hid, meta, lrc_text):
 
 def ensure_record_lrc(rec, force=False, method=None, model_size=None):
     """确保某条历史作品有对应的 LRC 歌词文件（data/history/<id>.lrc + .lrc.json 缓存）。
-    method: None/"light" 默认音频能量轻量对齐（无音频则回退文本估算）；
-            "asr" 使用 faster-whisper 词级时间戳精修（失败自动回退轻量对齐）。
+    method: None/"light" 原混音人声能量轻量对齐（无音频则回退文本估算）；
+            "vocal"  复用风格分析的 Demucs 人声分离，在人声轨上做能量对齐；
+            "asr"    faster-whisper 词级时间戳精修；
+            "asr_stem" Demucs 人声分离 + ASR 词级精修（最准）；
+            音频对齐失败会自动降级（asr_stem → asr → light → 文本估算）。
     返回含 lines 的完整元数据；无歌词 / 未完成 / 失败返回 None。"""
     if not isinstance(rec, dict):
         return None
@@ -511,27 +514,13 @@ def ensure_record_lrc(rec, force=False, method=None, model_size=None):
     dur = _lyrics_duration(rec)
     title = _rec_title(rec)
     audio_path = _lyrics_audio_path(rec)
-    want = method or "light"
+    want = method if method in align_lib.ALIGN_METHODS else "light"
     timed = lrc_lib.timed_lines(lyrics)
     lines, source, lrc_text = None, "", ""
-    align_info = {}
-    if timed and audio_path and want in ("light", "asr"):
-        if want == "asr":
-            lines, ai = align_lib.align_asr(timed, dur, audio_path, model_size=model_size)
-            align_info["asr"] = ai
-            if lines:
-                source = "asr"
-            else:
-                # ASR 失败（未安装 / 识别过少 / 匹配率低）→ 回退轻量音频对齐
-                lines, ai2 = align_lib.align_light(timed, dur, audio_path)
-                align_info["light"] = ai2
-                if lines:
-                    source = "light"
-        else:
-            lines, ai = align_lib.align_light(timed, dur, audio_path)
-            align_info["light"] = ai
-            if lines:
-                source = "light"
+    align_info, warnings = {}, []
+    if timed and audio_path:
+        lines, source, align_info, warnings = align_lib.align_with_method(
+            timed, dur, audio_path, method=want, model_size=model_size)
     if lines:
         lrc_text = lrc_lib.to_lrc(lines, title=title, artist="", length=dur)
     else:
@@ -539,10 +528,13 @@ def ensure_record_lrc(rec, force=False, method=None, model_size=None):
         if not built["lines"]:
             return None
         lines, source, lrc_text = built["lines"], built["source"], built["lrc"]
+        if align_info:
+            warnings.append("已按歌词段落结构与句长估算时间轴")
     meta = {
         "version": LRC_VERSION, "file": hid + ".lrc", "title": title, "source": source,
-        "method": "asr" if source == "asr" else ("light" if source == "light" else "text"),
-        "align": align_info,
+        "method": want if source in ("asr", "light") else "text",
+        "vocal_sep": bool(align_info.get("stem")),
+        "align": align_info, "warnings": warnings,
         "duration": round(dur, 2) if dur > 0 else (lines[-1]["t"] + 3.0 if lines else 0),
         "line_count": len(lines), "generated_at": _now(), "lines": lines,
     }
@@ -552,15 +544,16 @@ def ensure_record_lrc(rec, force=False, method=None, model_size=None):
 
 
 def refine_record_lrc(rec, method="asr", model_size=None):
-    """手动精修某条历史作品的 LRC（默认 ASR 词级对齐）；返回前端可直接刷新的结果"""
+    """手动精修某条历史作品的 LRC（ASR / 人声分离 ASR / 人声分离能量 / 轻量）；返回前端可直接刷新的结果"""
     if not isinstance(rec, dict):
         return {"ok": False, "error": "作品不存在"}
     if not (rec.get("lyrics") or "").strip():
         return {"ok": False, "error": "这首歌没有歌词"}
     if rec.get("status") != "completed" or not (rec.get("outputs") or []):
         return {"ok": False, "error": "作品尚未生成完成"}
-    if method == "asr" and not align_lib.asr_available():
-        return {"ok": False, "error": "本机未安装 faster-whisper，无法使用 ASR 精修（可改用轻量对齐）"}
+    method = method if method in align_lib.ALIGN_METHODS else "asr"
+    if method in ("asr", "asr_stem") and not align_lib.asr_available():
+        return {"ok": False, "error": "本机未安装 faster-whisper，无法使用 ASR 精修（可改用轻量 / 人声分离对齐）"}
     meta = ensure_record_lrc(rec, force=True, method=method, model_size=model_size)
     if not meta:
         return {"ok": False, "error": "歌词时间轴生成失败"}
@@ -572,12 +565,18 @@ def refine_record_lrc(rec, method="asr", model_size=None):
         pass
     out = {
         "ok": True, "id": rec.get("id"), "source": meta.get("source"), "method": meta.get("method"),
+        "vocal_sep": bool(meta.get("vocal_sep")),
         "lines": meta.get("lines") or [], "line_count": meta.get("line_count", 0),
-        "lrc": lrc_text, "align": meta.get("align") or {}, "meta": {k: v for k, v in meta.items() if k != "lines"},
+        "lrc": lrc_text, "align": meta.get("align") or {},
+        "warnings": meta.get("warnings") or [],
+        "meta": {k: v for k, v in meta.items() if k != "lines"},
     }
-    if method == "asr" and meta.get("source") != "asr":
+    if method in ("asr", "asr_stem") and meta.get("source") != "asr":
         ai = (meta.get("align") or {}).get("asr") or {}
-        out["warning"] = "ASR 精修未成功，已回退为音频轻量对齐" + ("：" + ai["error"] if ai.get("error") else "")
+        fallback = "人声分离后能量对齐" if meta.get("vocal_sep") else "音频轻量对齐"
+        out["warning"] = "ASR 精修未成功，已回退为%s" % fallback + ("：" + ai["error"] if ai.get("error") else "")
+    elif method in ("vocal", "asr_stem") and not meta.get("vocal_sep"):
+        out["warning"] = "人声分离未成功，已改用原混音对齐"
     return out
 
 
@@ -632,7 +631,8 @@ def source_lyrics_info(sid):
     except Exception:
         text = ""
     base.update({"has_lyrics": True, "lines": meta.get("lines") or [], "lrc": text,
-                 "source": meta.get("source", ""), "duration": meta.get("duration", 0),
+                 "source": meta.get("source", ""), "vocal_sep": bool(meta.get("vocal_sep")),
+                 "duration": meta.get("duration", 0),
                  "title": meta.get("title") or src["title"]})
     return base
 

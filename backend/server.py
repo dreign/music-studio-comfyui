@@ -20,6 +20,8 @@ import lyrics_engine
 import templates as tpl_lib
 import sfx as sfx_engine
 import editor as editor_engine
+import pyenv
+import tools as tools_engine
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
@@ -452,77 +454,9 @@ ANALYZER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audi
 ANALYZER_SCHEMA = 2   # 分析结果结构版本；升级分析器时递增以自动失效旧缓存
 
 
-_ANALYZER_PY_CACHE = {"path": None, "diag": []}
-
-
-def _site_has_librosa(py):
-    """不启动子进程，直接检查该 Python 的 site-packages 里是否有 librosa"""
-    exe_dir = os.path.dirname(os.path.normpath(py))
-    roots = [exe_dir]
-    if os.path.basename(exe_dir).lower() == "scripts":   # venv: <env>/Scripts/python.exe
-        roots.append(os.path.dirname(exe_dir))
-    for root in roots:
-        for sp in (os.path.join(root, "Lib", "site-packages"), os.path.join(root, "lib", "site-packages")):
-            if os.path.exists(os.path.join(sp, "librosa", "__init__.py")):
-                return True
-    return False
-
-
-def _probe_python(py):
-    """启动子进程验证 import librosa，返回 (是否成功, 说明)"""
-    kwargs = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = 0x08000000
-    try:
-        r = subprocess.run([py, "-c", "import librosa, numpy"], capture_output=True, timeout=60, **kwargs)
-        if r.returncode == 0:
-            return True, "librosa 可用"
-        tail = (r.stderr or b"").decode("utf-8", "ignore").strip().splitlines()
-        return False, "退出码 %s %s" % (r.returncode, (tail[-1] if tail else "")[:120])
-    except Exception as e:
-        return False, "探测异常 %s: %s" % (type(e).__name__, e)
-
-
-def _python_has_librosa(py):
-    ok, _ = _probe_python(py)
-    return ok
-
-
 def find_analyzer_python():
-    """查找带有 librosa 的 Python（优先 ComfyUI 的虚拟环境，并验证可导入）"""
-    cached = _ANALYZER_PY_CACHE.get("path")
-    if cached and os.path.exists(cached):
-        return cached
-    cands = []
-    env = os.environ.get("MUSIC_ANALYZER_PYTHON")
-    if env:
-        cands.append(env)
-    comfy_root = os.path.dirname(os.path.normpath(COMFY_INPUT))
-    cands.append(os.path.join(comfy_root, ".venv", "Scripts", "python.exe"))
-    cands.append(os.path.join(comfy_root, "standalone-env", "python.exe"))
-    cands.append(r"C:\Users\Administrator\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe")
-    cands.append(sys.executable)
-    diag = []
-    seen = set()
-    for c in cands:
-        if not c or c in seen:
-            continue
-        seen.add(c)
-        if not os.path.exists(c):
-            diag.append("%s -> 不存在" % c)
-            continue
-        # 先走文件系统检查（不依赖子进程），命中即用；否则再起子进程验证
-        if _site_has_librosa(c):
-            _ANALYZER_PY_CACHE["path"] = c
-            return c
-        ok, why = _probe_python(c)
-        diag.append("%s -> %s" % (c, why))
-        if ok:
-            _ANALYZER_PY_CACHE["path"] = c
-            return c
-    _ANALYZER_PY_CACHE["diag"] = diag
-    print("[analyzer] 未找到可用的分析 Python: " + " | ".join(diag), flush=True)
-    return None
+    """查找带有 librosa 的 Python（与 LRC 人声分离共用 pyenv 的探测与缓存）"""
+    return pyenv.find_analyzer_python(COMFY_INPUT)
 
 
 _ANALYZE_LOCKS = {}
@@ -577,7 +511,7 @@ def _kill_tree(pid):
 def _run_analyzer(p, local_name, meta, cache_path):
     py = find_analyzer_python()
     if not py:
-        diag = "；".join(_ANALYZER_PY_CACHE.get("diag") or [])
+        diag = pyenv.diag_text()
         raise RuntimeError("未找到可用于音频分析的 Python 环境（需要 librosa）" + (("｜" + diag) if diag else ""))
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
@@ -641,6 +575,17 @@ def list_reference_audio():
     return items
 
 # ---------------- HTTP Handler ----------------
+def _ascii_download_name(name):
+    """Content-Disposition 的 ASCII 回退文件名：中文名取扩展名，其余取 ASCII 部分"""
+    name = str(name or "")
+    root, ext = os.path.splitext(name)
+    a = root.encode("ascii", "ignore").decode().strip().replace('"', "")
+    e = re.sub(r"[^A-Za-z0-9.]", "", ext.encode("ascii", "ignore").decode())
+    if e and not e.startswith("."):
+        e = "." + e
+    return (a or "download") + (e if e and len(e) <= 8 else "")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MusicStudio/1.0"
 
@@ -677,6 +622,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.serve_file(os.path.join(FRONTEND, "style.css"), "text/css; charset=utf-8")
             if path == "/editor.js":
                 return self.serve_file(os.path.join(FRONTEND, "editor.js"), "application/javascript; charset=utf-8")
+            if path == "/tools.js":
+                return self.serve_file(os.path.join(FRONTEND, "tools.js"), "application/javascript; charset=utf-8")
             if path == "/api/health":
                 try:
                     comfy_get("/queue", timeout=10)  # 轻量心跳端点，避免每次拉取 9MB 的 object_info
@@ -719,7 +666,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.serve_audio_range(fpath, "text/plain; charset=utf-8", download_name=fname)
             if path == "/api/lrc/status":
                 return self._send(200, {"ok": True, "asr": bool(editor_engine.align_lib.asr_available()),
-                                        "asr_model": os.environ.get("MS_ASR_MODEL") or "small"})
+                                        "asr_model": os.environ.get("MS_ASR_MODEL") or "small",
+                                        "vocal_sep": bool(editor_engine.align_lib.demucs_available())})
             if path == "/api/drafts":
                 return self._send(200, {"ok": True, "drafts": drafts_index().get("drafts", [])})
             if path == "/api/reference":
@@ -813,6 +761,24 @@ class Handler(BaseHTTPRequestHandler):
                             "audio/wav" if fname.lower().endswith(".wav") else (
                                 "text/plain; charset=utf-8" if (fkey == "txt" or fname.lower().endswith(".lrc")) else "application/json; charset=utf-8"))))
                 return self.serve_audio_range(fpath, ctype, download_name=fname)
+            # ---------------- 音频工具箱 ----------------
+            if path == "/api/tools/mp3/download":
+                fpath, meta = tools_engine.mp3_file(qs.get("id", [""])[0])
+                if not fpath:
+                    return self._send(404, {"ok": False, "error": "转换结果不存在或已过期"})
+                return self.serve_audio_range(fpath, "audio/mpeg", download_name=meta.get("name") or "audio.mp3")
+            if path == "/api/tools/lrc/audio":
+                fpath, _meta = tools_engine.lrc_audio_file(qs.get("id", [""])[0])
+                if not fpath:
+                    return self._send(404, {"ok": False, "error": "音频不存在或已失效"})
+                ctype = editor_engine.EXT_CTYPE.get(os.path.splitext(fpath)[1].lower(), "application/octet-stream")
+                return self.serve_audio_range(fpath, ctype)
+            if path == "/api/tools/lrc/download":
+                text, meta = tools_engine.lrc_result(qs.get("id", [""])[0])
+                if text is None:
+                    return self._send(404, {"ok": False, "error": "LRC 尚未生成或已失效"})
+                return self._send_named(text.encode("utf-8-sig"), "text/plain; charset=utf-8",
+                                        meta.get("name") or "lyrics.lrc")
             return self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
             return self._send(500, {"ok": False, "error": str(e)})
@@ -820,6 +786,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         path = u.path
+        qs = parse_qs(u.query)
         length = int(self.headers.get("Content-Length", 0))
 
         # 参考音频上传走 multipart/form-data，单独处理
@@ -888,6 +855,40 @@ class Handler(BaseHTTPRequestHandler):
                 item = editor_engine.save_upload(filename, payload)
             except ValueError as e:
                 return self._send(400, {"ok": False, "error": str(e)})
+            return self._send(200, {"ok": True, "item": item})
+
+        # 工具箱：音频转 MP3（multipart/form-data，单个文件；?bitrate=128|192|256|320）
+        if path == "/api/tools/mp3/convert":
+            if "multipart/form-data" not in self.headers.get("Content-Type", ""):
+                return self._send(400, {"ok": False, "error": "需要 multipart/form-data"})
+            if length > tools_engine.MAX_UPLOAD_BYTES + 2 * 1024 * 1024:
+                return self._send(400, {"ok": False, "error": "文件过大（上限 %d MB）" % (tools_engine.MAX_UPLOAD_BYTES // (1024 * 1024))})
+            filename, payload = self._read_multipart_file(length)
+            if not filename or payload is None:
+                return self._send(400, {"ok": False, "error": "未找到上传音频"})
+            try:
+                item = tools_engine.convert_to_mp3(filename, payload, bitrate=qs.get("bitrate", ["320"])[0])
+            except ValueError as e:
+                return self._send(400, {"ok": False, "error": str(e)})
+            except Exception as e:
+                return self._send(500, {"ok": False, "error": str(e)})
+            return self._send(200, {"ok": True, "item": item})
+
+        # 工具箱：独立 LRC 工具上传音频（multipart/form-data）
+        if path == "/api/tools/lrc/upload":
+            if "multipart/form-data" not in self.headers.get("Content-Type", ""):
+                return self._send(400, {"ok": False, "error": "需要 multipart/form-data"})
+            if length > tools_engine.MAX_UPLOAD_BYTES + 2 * 1024 * 1024:
+                return self._send(400, {"ok": False, "error": "文件过大（上限 %d MB）" % (tools_engine.MAX_UPLOAD_BYTES // (1024 * 1024))})
+            filename, payload = self._read_multipart_file(length)
+            if not filename or payload is None:
+                return self._send(400, {"ok": False, "error": "未找到上传音频"})
+            try:
+                item = tools_engine.lrc_upload(filename, payload)
+            except ValueError as e:
+                return self._send(400, {"ok": False, "error": str(e)})
+            except Exception as e:
+                return self._send(500, {"ok": False, "error": str(e)})
             return self._send(200, {"ok": True, "item": item})
 
         raw = self.rfile.read(length) if length else b"{}"
@@ -1062,9 +1063,55 @@ class Handler(BaseHTTPRequestHandler):
                     history_record(rec)
                 return self._send(200 if res.get("ok") else 400, res)
 
+            # ---------------- 音频工具箱 ----------------
+            if path == "/api/tools/lrc/build":
+                try:
+                    res = tools_engine.lrc_build(body.get("id", ""), body.get("lyrics", ""),
+                                                 title=body.get("title", ""), artist=body.get("artist", ""),
+                                                 method=body.get("method", "light"))
+                except ValueError as e:
+                    return self._send(400, {"ok": False, "error": str(e)})
+                except Exception as e:
+                    return self._send(500, {"ok": False, "error": str(e)})
+                return self._send(200, res)
+            if path == "/api/tools/lrc/delete":
+                return self._send(200, tools_engine.lrc_delete(body.get("id", "")))
+
             return self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
             return self._send(500, {"ok": False, "error": str(e)})
+
+    def _send_named(self, data, ctype, download_name):
+        """带下载文件名的内存响应（LRC 文本下载等）"""
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        ascii_name = _ascii_download_name(download_name)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (
+            ascii_name, urllib.parse.quote(download_name)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_multipart_file(self, length):
+        """从 multipart/form-data 请求体中读取第一个带 filename 的文件部分 → (filename, bytes)"""
+        ctype = self.headers.get("Content-Type", "")
+        boundary = ctype.split("boundary=")[-1].strip().strip('"')
+        raw = self.rfile.read(length)
+        for part in raw.split(("--" + boundary).encode()):
+            if b"\r\n\r\n" not in part:
+                continue
+            head, _, rest = part.partition(b"\r\n\r\n")
+            m = re.search(rb'filename="([^"]*)"', head)
+            if not m:
+                continue
+            filename = m.group(1).decode("utf-8", "ignore")
+            if rest.endswith(b"\r\n"):
+                rest = rest[:-2]
+            return filename, rest
+        return None, None
 
     def serve_file(self, path, ctype):
         if not os.path.exists(path):
@@ -1104,8 +1151,7 @@ class Handler(BaseHTTPRequestHandler):
         if partial:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         if download_name:
-            ascii_name = download_name.encode("ascii", "ignore").decode().strip() or "download"
-            ascii_name = ascii_name.replace('"', "")
+            ascii_name = _ascii_download_name(download_name)
             self.send_header("Content-Disposition", "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (
                 ascii_name, urllib.parse.quote(download_name)))
         self.end_headers()
