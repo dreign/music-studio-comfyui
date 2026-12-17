@@ -607,7 +607,11 @@ async function uploadReference(file){
 function switchMode(mode){
   state.mode = mode;
   const isSfx = mode==="sfx";
+  const isEditor = mode==="editor";
   document.body.classList.toggle("sfx-mode", isSfx);
+  document.body.classList.toggle("editor-mode", isEditor);
+  if(isEditor && window.MSEditor) window.MSEditor.open();
+  if(!isEditor && window.MSEditor && window.MSEditor.state && window.MSEditor.state.visible) window.MSEditor.close();
   $$(".mode-btn").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));
   $("#imitatePanel").style.display = mode==="imitate"?"block":"none";
   $("#applyAnalyzedStyle").style.display = mode==="imitate"?"inline":"none";
@@ -1243,5 +1247,9 @@ function bind(){
       switchMode("sfx");
       if(hashSfx[1]) setTimeout(()=>loadSfxBatch(hashSfx[1]), 400);
     }, 300);
+  }
+  const hashEd = location.hash.match(/^#editor/);
+  if(hashEd){
+    setTimeout(()=>switchMode("editor"), 250);
   }
 })();

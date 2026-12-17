@@ -19,6 +19,7 @@ from datetime import datetime
 import lyrics_engine
 import templates as tpl_lib
 import sfx as sfx_engine
+import editor as editor_engine
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
@@ -668,6 +669,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.serve_file(os.path.join(FRONTEND, "app.js"), "application/javascript; charset=utf-8")
             if path == "/style.css":
                 return self.serve_file(os.path.join(FRONTEND, "style.css"), "text/css; charset=utf-8")
+            if path == "/editor.js":
+                return self.serve_file(os.path.join(FRONTEND, "editor.js"), "application/javascript; charset=utf-8")
             if path == "/api/health":
                 try:
                     comfy_get("/queue", timeout=10)  # 轻量心跳端点，避免每次拉取 9MB 的 object_info
@@ -736,6 +739,34 @@ class Handler(BaseHTTPRequestHandler):
                 ext = os.path.splitext(filename)[1].lower()
                 ctype = "audio/mpeg" if ext == ".mp3" else ("audio/wav" if ext == ".wav" else "application/octet-stream")
                 return self._send(200, data, ctype)
+            # ---------------- 音频编辑（混音台） ----------------
+            if path == "/api/editor/library":
+                return self._send(200, editor_engine.library())
+            if path == "/api/editor/stream":
+                sid = qs.get("sid", [""])[0]
+                src = editor_engine.resolve_source(sid)
+                if not src:
+                    return self._send(404, {"ok": False, "error": "素材不存在或已失效"})
+                ctype = editor_engine.EXT_CTYPE.get(os.path.splitext(src["path"])[1].lower(), "application/octet-stream")
+                return self.serve_audio_range(src["path"], ctype)
+            if path == "/api/editor/projects":
+                return self._send(200, editor_engine.list_projects())
+            if path == "/api/editor/project":
+                return self._send(200, editor_engine.get_project(qs.get("id", [""])[0]))
+            if path == "/api/editor/exports":
+                return self._send(200, editor_engine.list_exports())
+            if path == "/api/editor/export/download":
+                eid = qs.get("id", [""])[0]
+                fkey = qs.get("file", ["zip"])[0]
+                fpath, fname = editor_engine.export_file_path(eid, fkey)
+                if not fpath:
+                    return self._send(404, {"ok": False, "error": "导出文件不存在"})
+                ctype = "application/zip" if fname.lower().endswith(".zip") else (
+                    "audio/mpeg" if fname.lower().endswith(".mp3") else (
+                        "audio/flac" if fname.lower().endswith(".flac") else (
+                            "audio/wav" if fname.lower().endswith(".wav") else (
+                                "text/plain; charset=utf-8" if fkey == "txt" else "application/json; charset=utf-8"))))
+                return self.serve_audio_range(fpath, ctype, download_name=fname)
             return self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
             return self._send(500, {"ok": False, "error": str(e)})
@@ -782,6 +813,36 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "local": local_name,
                                      "comfy_name": comfy_name, "subfolder": subfolder,
                                      "size": len(payload)})
+
+        # 音频编辑器：上传本地音频素材（multipart/form-data）
+        if path == "/api/editor/upload":
+            ctype = self.headers.get("Content-Type", "")
+            if "multipart/form-data" not in ctype:
+                return self._send(400, {"ok": False, "error": "需要 multipart/form-data"})
+            if length > editor_engine.MAX_UPLOAD_BYTES + 2 * 1024 * 1024:
+                return self._send(400, {"ok": False, "error": "文件过大（上限 %d MB）" % (editor_engine.MAX_UPLOAD_BYTES // (1024 * 1024))})
+            boundary = ctype.split("boundary=")[-1].strip().strip('"')
+            raw = self.rfile.read(length)
+            filename, payload = None, None
+            for part in raw.split(("--" + boundary).encode()):
+                if b"\r\n\r\n" not in part:
+                    continue
+                head, _, rest = part.partition(b"\r\n\r\n")
+                m = re.search(rb'filename="([^"]*)"', head)
+                if not m:
+                    continue
+                filename = m.group(1).decode("utf-8", "ignore")
+                if rest.endswith(b"\r\n"):
+                    rest = rest[:-2]
+                payload = rest
+                break
+            if not filename or payload is None:
+                return self._send(400, {"ok": False, "error": "未找到上传文件"})
+            try:
+                item = editor_engine.save_upload(filename, payload)
+            except ValueError as e:
+                return self._send(400, {"ok": False, "error": str(e)})
+            return self._send(200, {"ok": True, "item": item})
 
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -921,6 +982,24 @@ class Handler(BaseHTTPRequestHandler):
                         JOBS[pid]["status"] = "cancelled"
                 return self._send(200, {"ok": True})
 
+            # ---------------- 音频编辑（混音台） ----------------
+            if path == "/api/editor/project/save":
+                try:
+                    return self._send(200, editor_engine.save_project(body))
+                except ValueError as e:
+                    return self._send(400, {"ok": False, "error": str(e)})
+            if path == "/api/editor/project/delete":
+                return self._send(200, editor_engine.delete_project(body.get("id", "")))
+            if path == "/api/editor/export":
+                try:
+                    return self._send(200, editor_engine.export_project(body))
+                except ValueError as e:
+                    return self._send(400, {"ok": False, "error": str(e)})
+                except RuntimeError as e:
+                    return self._send(500, {"ok": False, "error": str(e)})
+            if path == "/api/editor/export/delete":
+                return self._send(200, editor_engine.delete_export(body.get("id", "")))
+
             return self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
             return self._send(500, {"ok": False, "error": str(e)})
@@ -931,6 +1010,55 @@ class Handler(BaseHTTPRequestHandler):
         with open(path, "rb") as f:
             data = f.read()
         return self._send(200, data, ctype)
+
+    def serve_audio_range(self, path, ctype, download_name=None):
+        """支持 Range 的音频/文件响应：供 <audio> 拖动试听，也用于导出文件下载"""
+        size = os.path.getsize(path)
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        partial = False
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else size - 1
+                else:
+                    n = int(m.group(2))
+                    start = max(0, size - n)
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", "bytes */%d" % size)
+                    self.end_headers()
+                    return
+                end = min(end, size - 1)
+                partial = True
+        length = max(0, end - start + 1)
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(length))
+        if partial:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        if download_name:
+            ascii_name = download_name.encode("ascii", "ignore").decode().strip() or "download"
+            ascii_name = ascii_name.replace('"', "")
+            self.send_header("Content-Disposition", "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (
+                ascii_name, urllib.parse.quote(download_name)))
+        self.end_headers()
+        with open(path, "rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(256 * 1024, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except Exception:
+                    break
+                remaining -= len(chunk)
 
 
 if __name__ == "__main__":

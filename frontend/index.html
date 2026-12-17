@@ -26,6 +26,7 @@
     <button class="mode-btn active" data-mode="create">✦ 创作模式</button>
     <button class="mode-btn" data-mode="imitate">◇ 仿写模式</button>
     <button class="mode-btn" data-mode="sfx">◉ 配音模式</button>
+    <button class="mode-btn" data-mode="editor">✂ 混音编辑</button>
   </div>
   <div class="top-status">
     <div class="status-chip" id="comfyStatus"><span class="dot"></span><span class="label">检测 ComfyUI…</span></div>
@@ -322,6 +323,136 @@
   </div>
 </div>
 
+<!-- 音频编辑 / 混音台 -->
+<div class="editor-root" id="editorRoot">
+  <div class="ed-toolbar">
+    <div class="ed-tb-left">
+      <input class="ed-title-input" id="edTitle" placeholder="作品名称" maxlength="60">
+      <span class="ed-save-state" id="edSaveState">未保存</span>
+    </div>
+    <div class="ed-transport">
+      <button class="ed-tbtn" id="edToStart" title="回到开头">⏮</button>
+      <button class="ed-tbtn play" id="edPlay" title="播放 / 暂停 (空格)">▶</button>
+      <button class="ed-tbtn" id="edStop" title="停止并回到开头">■</button>
+      <div class="ed-time"><span id="edCurTime">00:00.0</span><span class="ed-time-sep">/</span><span id="edTotalTime">00:00.0</span></div>
+      <label class="ed-loopwrap"><input type="checkbox" id="edLoop"><span>循环</span></label>
+    </div>
+    <div class="ed-tb-right">
+      <button class="ed-tbtn" id="edUndo" title="撤销 (Ctrl+Z)">↶</button>
+      <button class="ed-tbtn" id="edRedo" title="重做 (Ctrl+Y)">↷</button>
+      <span class="ed-sep"></span>
+      <button class="ed-tool" id="edSplit" title="在播放头处切分所选片段 (S)">✂ 切分</button>
+      <button class="ed-tool" id="edDup" title="复制所选片段 (Ctrl+D)">⧉ 复制</button>
+      <button class="ed-tool" id="edDel" title="删除所选片段 (Delete)">🗑 删除</button>
+      <span class="ed-sep"></span>
+      <label class="ed-snap">吸附
+        <select id="edSnap">
+          <option value="0.1">0.1 秒</option>
+          <option value="0.25">0.25 秒</option>
+          <option value="0.5">0.5 秒</option>
+          <option value="1">1 秒</option>
+          <option value="beat">节拍</option>
+          <option value="off">关闭</option>
+        </select>
+      </label>
+      <label class="ed-bpm">BPM <input type="number" id="edBpm" min="30" max="240" step="1" value="120"></label>
+      <span class="ed-sep"></span>
+      <button class="ed-tbtn" id="edZoomOut" title="缩小时间线">−</button>
+      <button class="ed-tbtn" id="edZoomIn" title="放大时间线">＋</button>
+      <button class="ed-tool" id="edSaveBtn" title="保存到我的工程 (Ctrl+S)">保存工程</button>
+      <button class="ed-tool primary" id="edExportOpen">⇩ 合规导出</button>
+    </div>
+  </div>
+
+  <div class="ed-body">
+    <aside class="ed-side">
+      <div class="ed-side-tabs" id="edLibTabs">
+        <button class="ed-side-tab active" data-tab="songs">作品</button>
+        <button class="ed-side-tab" data-tab="sfx">音效</button>
+        <button class="ed-side-tab" data-tab="uploads">上传</button>
+      </div>
+      <div class="ed-side-hint">点「＋」加到当前轨道（播放头位置；未选轨道则新建）；也可以把条目拖到右侧时间线</div>
+      <div class="ed-lib-list" id="edLibList"><div class="ed-lib-empty">正在读取素材…</div></div>
+      <div class="ed-upload-row">
+        <button class="ed-tool" id="edUploadBtn">＋ 上传本地音频</button>
+        <input type="file" id="edUploadInput" accept=".mp3,.m4a,.wav,.flac,.ogg,.opus,.aac,audio/*" multiple style="display:none">
+        <span class="ed-upload-tip">mp3 / m4a / wav / flac / ogg · 单文件 ≤120MB</span>
+      </div>
+      <div class="ed-side-tabs ed-side-tabs-2" id="edStoreTabs">
+        <button class="ed-side-tab active" data-tab="projects">我的工程</button>
+        <button class="ed-side-tab" data-tab="exports">最近导出</button>
+      </div>
+      <div class="ed-store-list" id="edStoreList"></div>
+    </aside>
+
+    <section class="ed-main">
+      <div class="ed-tl" id="edTl">
+        <div class="ed-corner"><span id="edTrackCount">0 条轨道</span></div>
+        <div class="ed-ruler-wrap" id="edRulerWrap"><canvas id="edRuler"></canvas></div>
+        <div class="ed-heads-wrap" id="edHeadsWrap"><div class="ed-heads" id="edHeads"></div></div>
+        <div class="ed-canvas-wrap" id="edCanvasWrap">
+          <div class="ed-canvas-stack" id="edCanvasStack">
+            <canvas id="edCanvas"></canvas>
+            <canvas id="edPlayLayer"></canvas>
+          </div>
+        </div>
+      </div>
+      <div class="ed-inspector" id="edInspector"></div>
+      <div class="ed-master">
+        <div class="ed-master-vol">
+          <span class="ed-master-label">主音量</span>
+          <input type="range" id="edMasterVol" min="0" max="150" step="1" value="100">
+          <span class="ed-master-val" id="edMasterVal">0.0 dB</span>
+        </div>
+        <div class="ed-master-info">空格 播放/暂停 · S 在播放头切分 · Del 删除片段 · Ctrl+D 复制 · Ctrl+Z 撤销 · 拖动片段移动/换轨，拖左右边缘裁剪 · 按住 Alt 临时关闭吸附</div>
+      </div>
+    </section>
+  </div>
+  <audio id="edPreviewAudio" style="display:none"></audio>
+</div>
+
+<!-- 合规导出弹窗 -->
+<div class="modal" id="exportModal" style="display:none">
+  <div class="modal-box ed-export-box">
+    <div class="modal-head"><h3>合规导出</h3><button class="modal-close" id="exportClose">×</button></div>
+    <div class="modal-body" id="exportBody">
+      <div class="ed-exp-grid">
+        <label class="ed-field"><span>作品名称</span><input type="text" id="exTitle" maxlength="60"></label>
+        <label class="ed-field"><span>署名 / 作者（可选）</span><input type="text" id="exArtist" maxlength="60" placeholder="发布时使用的作者名"></label>
+        <label class="ed-field"><span>音频格式</span><select id="exFormat">
+          <option value="mp3">MP3 320kbps（体积小，通用）</option>
+          <option value="wav24">WAV 24-bit（无损母带）</option>
+          <option value="wav16">WAV 16-bit（无损兼容）</option>
+          <option value="flac">FLAC 无损压缩</option>
+        </select></label>
+        <label class="ed-field"><span>采样率</span><select id="exRate"><option value="48000">48 kHz</option><option value="44100">44.1 kHz</option></select></label>
+        <label class="ed-field"><span>响度归一化（EBU R128）</span><select id="exNorm">
+          <option value="-14">-14 LUFS · 流媒体平台推荐</option>
+          <option value="-16">-16 LUFS · 播客 / 通用</option>
+          <option value="-23">-23 LUFS · 广播</option>
+          <option value="off">关闭（仅防削波限幅）</option>
+        </select></label>
+        <div class="ed-field"><span>真峰值上限</span><div class="ed-static">-1.0 dBTP（开启归一化时自动限幅）</div></div>
+      </div>
+      <div class="ed-exp-flags">
+        <label class="ed-flag"><input type="checkbox" id="exCue" checked>
+          <div><b>显式标识：开头加入 0.8 秒「AI 生成」节奏提示音</b>
+          <small>660Hz / 880Hz 四声双音提示，在音频起始位置可被听众明显感知（相应片段会整体后移 0.8 秒）</small></div></label>
+        <label class="ed-flag"><input type="checkbox" id="exAigc" checked>
+          <div><b>隐式标识：写入 GB 45438-2025 元数据（AIGC 字段）</b>
+          <small>MP3 → ID3v2 TXXX[AIGC]；WAV → RIFF AIGC 子块；FLAC → VORBIS_COMMENT[AIGC]，导出后自动回读校验</small></div></label>
+      </div>
+      <div class="ed-exp-note">导出包（zip）包含：混音音频 · 合规说明.txt · manifest.json（AIGC 字段、响度、SHA-256）· 可再编辑工程文件。依据《人工智能生成合成内容标识办法》（2025-09-01 施行）与 GB 45438-2025。</div>
+      <div class="ed-exp-result" id="exResult" style="display:none"></div>
+      <div class="ed-exp-actions">
+        <button class="ed-tool" id="exCancel">关闭</button>
+        <button class="ed-tool primary" id="exGo">开始导出</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/editor.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
