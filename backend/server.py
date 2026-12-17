@@ -100,7 +100,8 @@ def discover_models():
                 "name": "ACE-Step 1.5 Turbo",
                 "desc": "支持 BPM/调性/拍号/语言精细控制，续写重绘翻唱全能",
                 "unets": pick(unets, ["acestep_v1.5"]),
-                "clips": pick(clips, ["qwen_0.6b_ace15", "qwen_4b_ace15"]),
+                "clips": pick(clips, ["qwen_0.6b_ace15"]),
+                "clips_lm": pick(clips, ["qwen_4b_ace15", "qwen_1.7b_ace15"]),
                 "vaes": pick(vaes, ["ace_1.5_vae"]),
             },
         },
@@ -211,23 +212,26 @@ def build_ace_prompt(cfg):
     timesig = str(cfg.get("timesignature", "4"))
     language = cfg.get("language", "zh")
     unet = cfg.get("ace_unet") or "acestep_v1.5_turbo.safetensors"
-    clip = cfg.get("ace_clip") or "qwen_0.6b_ace15.safetensors"
+    # ACE-Step 1.5 需要两个文本编码器：0.6B 负责条件句向量，4B 负责生成音频语义 code
+    clip_base = cfg.get("ace_clip") or "qwen_0.6b_ace15.safetensors"
+    clip_lm = cfg.get("ace_clip_lm") or "qwen_4b_ace15.safetensors"
     vae = cfg.get("ace_vae") or "ace_1.5_vae.safetensors"
     return {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
-        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip, "type": "ace", "device": "default"}},
+        "3": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": clip_base, "clip_name2": clip_lm, "type": "ace", "device": "default"}},
         "7": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
         "13": {"class_type": "TextEncodeAceStepAudio1.5", "inputs": {
             "clip": ["3", 0], "tags": tags, "lyrics": lyrics, "seed": seed,
             "bpm": bpm, "duration": duration, "timesignature": timesig,
             "language": language, "keyscale": key,
-            "generate_audio_codes": True, "cfg_scale": 1.0,
-            "temperature": 1.0, "top_p": 0.95, "top_k": 100, "min_p": 0.0}},
+            "generate_audio_codes": True, "cfg_scale": 2.0,
+            "temperature": 0.85, "top_p": 0.9, "top_k": 0, "min_p": 0.0}},
         "10": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["13", 0]}},
         "15": {"class_type": "EmptyAceStep1.5LatentAudio", "inputs": {"seconds": duration, "batch_size": 1}},
-        "17": {"class_type": "ModelSamplingACEStep", "inputs": {"model": ["1", 0], "shift": 1.0}},
+        "17": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
         "9": {"class_type": "KSampler", "inputs": {
-            "model": ["17", 0], "seed": seed, "steps": 20, "cfg": 1.0,
+            "model": ["17", 0], "seed": seed, "steps": 8, "cfg": 1.0,
             "sampler_name": "euler", "scheduler": "simple",
             "positive": ["13", 0], "negative": ["10", 0],
             "latent_image": ["15", 0], "denoise": 1.0}},

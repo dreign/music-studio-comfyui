@@ -38,8 +38,8 @@ SFX_MODELS = {
     "ace_step15": {
         "name": "ACE-Step 1.5",
         "short": "ACE-Step",
-        "desc": "音乐生成模型，可尝试氛围铺底、带节奏感的短音效",
-        "fit": "氛围 / 铺底",
+        "desc": "音乐生成模型，纯器乐模式下也能出单点音效与氛围铺底",
+        "fit": "氛围 / 单点音效",
         "recommend": False,
     },
     "minimax_music3": {
@@ -92,8 +92,9 @@ def _comfy_filenames():
     data = {
         "stable_ckpt": pick(ckpts, ["stable-audio"]),
         "stable_t5": pick(clips, ["t5-base"]),
-        "ace_unet": pick(unets, ["acestep_v1.5"]),
-        "ace_clip": pick(clips, ["ace15"]),
+        "ace_unet": pick(unets, ["acestep_v1.5_turbo", "acestep_v1.5"]),
+        "ace_clip": pick(clips, ["qwen_0.6b_ace15"]),
+        "ace_clip_lm": pick(clips, ["qwen_4b_ace15", "qwen_1.7b_ace15"]),
         "ace_vae": pick(vaes, ["ace_1.5_vae"]),
         "mm_unet": pick(unets, ["minimax_music3_dit"]),
         "mm_clip": pick(clips, ["minimax_music3_text_encoder"]),
@@ -111,7 +112,8 @@ def availability():
         return {k: {"available": False, "reason": "无法读取 ComfyUI 模型列表: %s" % e} for k in SFX_MODELS}
     checks = {
         "stable_audio": [("stable_ckpt", "stable-audio-open 检查点"), ("stable_t5", "t5-base 文本编码器")],
-        "ace_step15": [("ace_unet", "acestep_v1.5 UNet"), ("ace_clip", "qwen ace15 文本编码器"), ("ace_vae", "ace_1.5 VAE")],
+        "ace_step15": [("ace_unet", "acestep_v1.5 UNet"), ("ace_clip", "qwen_0.6b_ace15 文本编码器"),
+                       ("ace_clip_lm", "qwen_4b_ace15 音频语义编码器"), ("ace_vae", "ace_1.5 VAE")],
         "minimax_music3": [("mm_unet", "minimax_music3_dit"), ("mm_clip", "minimax_music3 文本编码器"), ("mm_vae", "minimax_music3 VAE")],
     }
     out = {}
@@ -119,10 +121,6 @@ def availability():
         missing = [label for slot, label in need if not res.get(slot)]
         out[key] = {"available": not missing,
                     "reason": ("缺少 " + " / ".join(missing)) if missing else ""}
-    # ACE-Step 1.5 在当前 ComfyUI 0.48.2 环境文本编码输出空条件（KSampler NoneType），暂不参与配音对比
-    if out["ace_step15"]["available"]:
-        out["ace_step15"] = {"available": False,
-                             "reason": "当前 ComfyUI 的 ACE-Step 条件编码异常（KSampler 收到空条件），已暂时禁用"}
     return out
 
 
@@ -168,18 +166,19 @@ def _build_ace(en, dur, seed, res):
     dur = max(4.0, min(30.0, round(float(dur), 1)))
     return {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": res["ace_unet"], "weight_dtype": "default"}},
-        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": res["ace_clip"], "type": "ace", "device": "default"}},
+        "3": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": res["ace_clip"], "clip_name2": res["ace_clip_lm"], "type": "ace", "device": "default"}},
         "7": {"class_type": "VAELoader", "inputs": {"vae_name": res["ace_vae"]}},
         "13": {"class_type": "TextEncodeAceStepAudio1.5", "inputs": {
             "clip": ["3", 0], "tags": en, "lyrics": "[Instrumental]", "seed": seed,
             "bpm": 80, "duration": dur, "timesignature": "4", "language": "en",
-            "keyscale": "C major", "generate_audio_codes": True, "cfg_scale": 1.0,
-            "temperature": 1.0, "top_p": 0.95, "top_k": 100, "min_p": 0.0}},
+            "keyscale": "C major", "generate_audio_codes": True, "cfg_scale": 2.0,
+            "temperature": 0.85, "top_p": 0.9, "top_k": 0, "min_p": 0.0}},
         "10": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["13", 0]}},
         "15": {"class_type": "EmptyAceStep1.5LatentAudio", "inputs": {"seconds": dur, "batch_size": 1}},
-        "17": {"class_type": "ModelSamplingACEStep", "inputs": {"model": ["1", 0], "shift": 1.0}},
+        "17": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
         "9": {"class_type": "KSampler", "inputs": {
-            "model": ["17", 0], "seed": seed, "steps": 20, "cfg": 1.0,
+            "model": ["17", 0], "seed": seed, "steps": 8, "cfg": 1.0,
             "sampler_name": "euler", "scheduler": "simple",
             "positive": ["13", 0], "negative": ["10", 0], "latent_image": ["15", 0], "denoise": 1.0}},
         "12": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["9", 0], "vae": ["7", 0]}},
