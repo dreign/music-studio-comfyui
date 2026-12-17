@@ -373,19 +373,40 @@ ANALYZER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audi
 ANALYZER_SCHEMA = 2   # 分析结果结构版本；升级分析器时递增以自动失效旧缓存
 
 
-_ANALYZER_PY_CACHE = {"path": None}
+_ANALYZER_PY_CACHE = {"path": None, "diag": []}
 
 
-def _python_has_librosa(py):
+def _site_has_librosa(py):
+    """不启动子进程，直接检查该 Python 的 site-packages 里是否有 librosa"""
+    exe_dir = os.path.dirname(os.path.normpath(py))
+    roots = [exe_dir]
+    if os.path.basename(exe_dir).lower() == "scripts":   # venv: <env>/Scripts/python.exe
+        roots.append(os.path.dirname(exe_dir))
+    for root in roots:
+        for sp in (os.path.join(root, "Lib", "site-packages"), os.path.join(root, "lib", "site-packages")):
+            if os.path.exists(os.path.join(sp, "librosa", "__init__.py")):
+                return True
+    return False
+
+
+def _probe_python(py):
+    """启动子进程验证 import librosa，返回 (是否成功, 说明)"""
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = 0x08000000
     try:
-        r = subprocess.run([py, "-c", "import librosa, numpy"], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=60, **kwargs)
-        return r.returncode == 0
-    except Exception:
-        return False
+        r = subprocess.run([py, "-c", "import librosa, numpy"], capture_output=True, timeout=60, **kwargs)
+        if r.returncode == 0:
+            return True, "librosa 可用"
+        tail = (r.stderr or b"").decode("utf-8", "ignore").strip().splitlines()
+        return False, "退出码 %s %s" % (r.returncode, (tail[-1] if tail else "")[:120])
+    except Exception as e:
+        return False, "探测异常 %s: %s" % (type(e).__name__, e)
+
+
+def _python_has_librosa(py):
+    ok, _ = _probe_python(py)
+    return ok
 
 
 def find_analyzer_python():
@@ -402,11 +423,41 @@ def find_analyzer_python():
     cands.append(os.path.join(comfy_root, "standalone-env", "python.exe"))
     cands.append(r"C:\Users\Administrator\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe")
     cands.append(sys.executable)
+    diag = []
+    seen = set()
     for c in cands:
-        if c and os.path.exists(c) and _python_has_librosa(c):
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        if not os.path.exists(c):
+            diag.append("%s -> 不存在" % c)
+            continue
+        # 先走文件系统检查（不依赖子进程），命中即用；否则再起子进程验证
+        if _site_has_librosa(c):
             _ANALYZER_PY_CACHE["path"] = c
             return c
+        ok, why = _probe_python(c)
+        diag.append("%s -> %s" % (c, why))
+        if ok:
+            _ANALYZER_PY_CACHE["path"] = c
+            return c
+    _ANALYZER_PY_CACHE["diag"] = diag
+    print("[analyzer] 未找到可用的分析 Python: " + " | ".join(diag), flush=True)
     return None
+
+
+_ANALYZE_LOCKS = {}
+_ANALYZE_LOCKS_GUARD = threading.Lock()
+
+
+def _analyze_lock_for(local_name):
+    """同一文件的并发分析请求串行化，避免重复跑 Demucs 抢占显存"""
+    with _ANALYZE_LOCKS_GUARD:
+        lk = _ANALYZE_LOCKS.get(local_name)
+        if lk is None:
+            lk = threading.Lock()
+            _ANALYZE_LOCKS[local_name] = lk
+        return lk
 
 
 def analyze_reference_audio(local_name, force=False):
@@ -423,22 +474,55 @@ def analyze_reference_audio(local_name, force=False):
         if cached and cached.get("ok") and cached.get("schema") == ANALYZER_SCHEMA:
             return cached
 
+    with _analyze_lock_for(local_name):
+        # 等锁期间可能已有同文件的请求算完并写入缓存
+        if not force:
+            cached = load_json(cache_path, None)
+            if cached and cached.get("ok") and cached.get("schema") == ANALYZER_SCHEMA:
+                return cached
+        return _run_analyzer(p, local_name, meta, cache_path)
+
+
+def _kill_tree(pid):
+    """结束进程及其子进程（Windows 用 taskkill /T，避免孤儿进程继续占用显存）"""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        else:
+            os.kill(pid, 9)
+    except Exception:
+        pass
+
+
+def _run_analyzer(p, local_name, meta, cache_path):
     py = find_analyzer_python()
     if not py:
-        raise RuntimeError("未找到可用于音频分析的 Python 环境（需要 librosa）")
+        diag = "；".join(_ANALYZER_PY_CACHE.get("diag") or [])
+        raise RuntimeError("未找到可用于音频分析的 Python 环境（需要 librosa）" + (("｜" + diag) if diag else ""))
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    # Demucs 权重已在本机缓存，强制离线加载，避免 huggingface_hub 联网校验在代理环境下挂住
+    env["HF_HUB_OFFLINE"] = "1"
+    env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW，避免弹黑框
+    proc = subprocess.Popen(
+        [py, ANALYZER_SCRIPT, p, meta.get("original") or local_name],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **kwargs)
     try:
-        proc = subprocess.run(
-            [py, ANALYZER_SCRIPT, p, meta.get("original") or local_name],
-            capture_output=True, timeout=240, env=env, **kwargs)
+        out_b, err_b = proc.communicate(timeout=240)
     except subprocess.TimeoutExpired:
-        raise RuntimeError("音频分析超时")
-    out = proc.stdout.decode("utf-8", "ignore").strip()
-    err = proc.stderr.decode("utf-8", "ignore").strip()
+        _kill_tree(proc.pid)
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise RuntimeError("音频分析超时（模型显存被占用时可能变慢，请稍后重试）")
+    out = (out_b or b"").decode("utf-8", "ignore").strip()
+    err = (err_b or b"").decode("utf-8", "ignore").strip()
     lines = [ln for ln in out.splitlines() if ln.strip()]
     result = None
     for ln in reversed(lines):
@@ -449,7 +533,7 @@ def analyze_reference_audio(local_name, force=False):
             except Exception:
                 continue
     if result is None:
-        raise RuntimeError("音频分析失败：%s" % (err[-400:] or out[-400:] or "分析器无输出"))
+        raise RuntimeError("音频分析失败：%s" % (err[-400:] or out[-400:] or ("分析器无输出，退出码 %s" % proc.returncode)))
     if not result.get("ok"):
         raise RuntimeError(result.get("error") or "音频分析失败")
     result["analyzed_at"] = datetime.now().isoformat(timespec="seconds")
@@ -777,7 +861,18 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"MusicStudio backend starting on http://127.0.0.1:{PORT}")
-    print(f"ComfyUI upstream: {COMFY}")
+    # 以 pythonw（无控制台）方式启动时 sys.stdout / sys.stderr 为 None，把日志写入 data/server.log
+    if sys.stdout is None or os.environ.get("MUSIC_STUDIO_LOGFILE"):
+        log_path = os.environ.get("MUSIC_STUDIO_LOGFILE") or os.path.join(ROOT, "data", "server.log")
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            _logf = open(log_path, "a", encoding="utf-8", buffering=1)
+            sys.stdout = _logf
+            sys.stderr = _logf
+        except Exception:
+            pass
+    print("==== %s MusicStudio backend starting on http://127.0.0.1:%d" % (
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"), PORT), flush=True)
+    print(f"ComfyUI upstream: {COMFY}", flush=True)
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     srv.serve_forever()

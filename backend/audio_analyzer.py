@@ -17,6 +17,12 @@
 import sys, os, json, subprocess, tempfile, warnings, math
 warnings.filterwarnings("ignore")
 
+# Demucs 分轨模型已缓存在本机；禁止它联网向 HuggingFace 校验/下载元数据
+# （有代理或断网环境会在这里长时间挂起），离线直接用缓存
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
 import numpy as np
 
 try:
@@ -101,9 +107,18 @@ def separate_stems(path, total):
         return None
     try:
         use_cuda = bool(torch.cuda.is_available())
+        if use_cuda:
+            # 显存被其它任务（如 ComfyUI 生成音乐）占用时，强行上 GPU 会退化成共享内存而极慢，
+            # 此时直接走 CPU，结果一致且耗时可控。
+            try:
+                free, _total = torch.cuda.mem_get_info()
+                if free < 3.5 * 1024 ** 3:
+                    use_cuda = False
+            except Exception:
+                pass
     except Exception:
         use_cuda = False
-    sec = 35 if use_cuda else 18
+    sec = 35 if use_cuda else 22
     start = round(total * 0.30, 2) if total > sec + 20 else 0.0
     tmp = tempfile.NamedTemporaryFile(prefix="msstem_", suffix=".wav", delete=False)
     tmp_path = tmp.name
