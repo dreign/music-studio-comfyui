@@ -13,6 +13,7 @@ let state = {
   currentOutputs: null,
   vocal: [],            // 人声选择：male / female，默认都不选
   reference: null,      // 当前选中的参考音频 {local, comfy_name, original, ...}
+  refAnalysis: null,    // 当前参考音频的风格分析结果
 };
 
 /* 段落标记配置（与后端歌词引擎保持一致） */
@@ -267,16 +268,113 @@ function toggleVocal(v){
 function setReference(ref){
   state.reference = ref;
   const box = $("#refCurrent");
+  const btn = $("#refAnalyzeBtn");
   if(ref){
     box.style.display = "flex";
+    btn.style.display = "inline-block";
     $("#refCurrentName").textContent = ref.original || ref.comfy_name;
     $("#refPreview").src = API + "/api/reference/audio?name=" + encodeURIComponent(ref.local);
     $$(".ref-chip").forEach(c=>c.classList.toggle("active", c.dataset.local===ref.local));
+    if(state.refAnalysis && state.refAnalysis.local===ref.local){
+      renderRefAnalysis(state.refAnalysis);
+    }else{
+      state.refAnalysis = null;
+      $("#refAnalysis").style.display = "none";
+    }
   }else{
     box.style.display = "none";
+    btn.style.display = "none";
     $("#refPreview").src = "";
+    $("#refAnalysis").style.display = "none";
+    state.refAnalysis = null;
     $$(".ref-chip").forEach(c=>c.classList.remove("active"));
   }
+}
+
+/* ===== 参考音频风格分析 ===== */
+async function analyzeReference(force=false){
+  if(!state.reference){ toast("请先选择参考音频","error"); return; }
+  const box = $("#refAnalysis");
+  const btn = $("#refAnalyzeBtn");
+  box.style.display = "block";
+  box.innerHTML = `<div class="ra-loading">正在分析音频的节奏、调性、音色与能量（约 5–10 秒）…</div>`;
+  btn.disabled = true;
+  try{
+    const r = await fetch(API+"/api/reference/analyze",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({local: state.reference.local, force})
+    }).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error || "分析失败");
+    state.refAnalysis = r;
+    renderRefAnalysis(r);
+    toast("风格分析完成","success");
+  }catch(e){
+    box.innerHTML = `<div class="ra-error">分析失败：${escapeHtml(e.message)}</div>`;
+    toast("分析失败："+e.message,"error");
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+function renderRefAnalysis(a){
+  const f = a.features || {};
+  const s = a.style || {};
+  const box = $("#refAnalysis");
+  box.style.display = "block";
+  const metrics = [
+    ["BPM", Math.round(f.bpm||0)],
+    ["调性", f.key || "-"],
+    ["能量", f.energy ?? "-"],
+    ["律动", f.danceability ?? "-"],
+    ["明亮度", (f.spectral_centroid_hz||0) + "Hz"],
+    ["节奏规律", Math.round((f.rhythm_regularity||0)*100) + "%"],
+  ];
+  const tags = (s.tags||[]).map(t=>`<span class="tag">${escapeHtml(t)}</span>`).join("")
+    + (s.feature_tags||[]).map(t=>`<span class="tag green">${escapeHtml(t)}</span>`).join("");
+  const curve = (f.energy_curve||[]).map((v,i)=>
+    `<div class="ra-bar" style="height:${Math.max(6, Math.round(v*44))}px" title="第${i+1}段 ${Math.round(v*100)}%"></div>`
+  ).join("");
+  const top = (s.candidates && s.candidates[0]) ? s.candidates[0].score : 0;
+  box.innerHTML = `
+    <div class="ra-head">
+      <div class="ra-title"><span class="ra-spark">✦</span> 风格分析
+        <span class="ra-file">${escapeHtml(a.file||"")}</span></div>
+      <button class="ra-mini" id="raReanalyze">重新分析</button>
+    </div>
+    <div class="ra-main">
+      <span class="ra-badge">${escapeHtml(s.primary||"未知风格")}</span>
+      <span class="ra-conf">匹配度 ${top}% · ${escapeHtml((f.bpm||0).toFixed(0))} BPM · ${escapeHtml(f.key||"")}</span>
+    </div>
+    <div class="ra-tags">${tags}</div>
+    <div class="ra-metrics">
+      ${metrics.map(([k,v])=>`<div class="ra-metric"><span>${k}</span><b>${escapeHtml(String(v))}</b></div>`).join("")}
+    </div>
+    <div class="ra-desc">${escapeHtml(s.description||"")}</div>
+    <div class="ra-curve-wrap">
+      <span class="ra-curve-label">能量曲线</span>
+      <div class="ra-curve">${curve}</div>
+      <span class="ra-curve-note">${escapeHtml(f.curve_summary||"")}</span>
+    </div>
+    <div class="ra-style">
+      <div class="ra-style-label">匹配的风格提示词（可直接用于生成）</div>
+      <div class="style-output" id="raStylePrompt">${escapeHtml(s.generated_style||"")}</div>
+      <div class="ra-actions">
+        <button class="btn-outline accent" id="raApplyStyle">套用到风格输入框</button>
+        <button class="btn-outline" id="raCopyStyle">复制提示词</button>
+      </div>
+    </div>`;
+  const applyStylePrompt = () => {
+    $("#styleInput").value = s.generated_style || "";
+    toast("已套用风格提示词","success");
+  };
+  $("#raApplyStyle").addEventListener("click", ()=>{ applyStylePrompt(); $("#styleInput").focus(); });
+  $("#raCopyStyle").addEventListener("click", async ()=>{
+    try{
+      await navigator.clipboard.writeText(s.generated_style||"");
+      toast("提示词已复制","success");
+    }catch(e){ toast("复制失败，请手动选择文本","error"); }
+  });
+  $("#raReanalyze").addEventListener("click", ()=>analyzeReference(true));
 }
 async function loadReferences(){
   try{
@@ -310,7 +408,10 @@ async function uploadReference(file){
     // 载入后自动选中刚上传的
     const items = (await fetch(API+"/api/reference").then(x=>x.json())).items||[];
     const fresh = items.find(x=>x.local===r.local);
-    if(fresh) setReference(fresh);
+    if(fresh){
+      setReference(fresh);
+      analyzeReference(false);   // 上传后自动分析风格
+    }
   }catch(e){ toast("上传失败："+e.message,"error"); }
 }
 
@@ -563,6 +664,7 @@ function bind(){
     e.target.value = "";
   });
   $("#refRemove").addEventListener("click",()=>setReference(null));
+  $("#refAnalyzeBtn").addEventListener("click",()=>analyzeReference(false));
   $("#refreshModels").addEventListener("click",()=>{ loadModels(); checkHealth(); toast("模型列表已刷新"); });
   $$(".bottom-tab").forEach(t=>t.addEventListener("click",()=>{
     $$(".bottom-tab").forEach(x=>x.classList.toggle("active",x===t));

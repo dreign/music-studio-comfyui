@@ -156,6 +156,7 @@
               <div class="ref-sub">上传 mp3 / m4a，仿写将提取其旋律走向（最多 30MB）</div>
             </div>
           </div>
+          <button class="btn-outline accent" id="refAnalyzeBtn" style="display:none">✦ 分析风格</button>
           <button class="btn-outline" id="refUploadBtn">＋ 上传音频</button>
           <input type="file" id="refFileInput" accept=".mp3,.m4a,audio/mpeg,audio/mp4" style="display:none">
         </div>
@@ -166,6 +167,7 @@
           <button class="ref-remove" id="refRemove" title="移除参考音频">×</button>
         </div>
         <div class="ref-list" id="refList"></div>
+        <div class="ref-analysis" id="refAnalysis" style="display:none"></div>
       </div>
 
       <div class="analysis-empty" id="analysisEmpty">

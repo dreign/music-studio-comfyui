@@ -11,7 +11,7 @@
   7. 参考音频上传（仿写模式，mp3/m4a）
 """
 
-import os, json, time, uuid, urllib.request, urllib.error, threading, re, mimetypes
+import os, json, time, uuid, urllib.request, urllib.error, threading, re, mimetypes, sys, subprocess
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime
@@ -362,6 +362,95 @@ def upload_audio_to_comfy(local_path, filename):
             f.write(payload)
         return filename, "", False
 
+# ---------------- 参考音频风格分析 ----------------
+ANALYZER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audio_analyzer.py")
+
+
+_ANALYZER_PY_CACHE = {"path": None}
+
+
+def _python_has_librosa(py):
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x08000000
+    try:
+        r = subprocess.run([py, "-c", "import librosa, numpy"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60, **kwargs)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def find_analyzer_python():
+    """查找带有 librosa 的 Python（优先 ComfyUI 的虚拟环境，并验证可导入）"""
+    cached = _ANALYZER_PY_CACHE.get("path")
+    if cached and os.path.exists(cached):
+        return cached
+    cands = []
+    env = os.environ.get("MUSIC_ANALYZER_PYTHON")
+    if env:
+        cands.append(env)
+    comfy_root = os.path.dirname(os.path.normpath(COMFY_INPUT))
+    cands.append(os.path.join(comfy_root, ".venv", "Scripts", "python.exe"))
+    cands.append(os.path.join(comfy_root, "standalone-env", "python.exe"))
+    cands.append(r"C:\Users\Administrator\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe")
+    cands.append(sys.executable)
+    for c in cands:
+        if c and os.path.exists(c) and _python_has_librosa(c):
+            _ANALYZER_PY_CACHE["path"] = c
+            return c
+    return None
+
+
+def analyze_reference_audio(local_name, force=False):
+    """调用 audio_analyzer.py 分析参考音频的风格，结果会缓存到 <文件>.analysis.json"""
+    if not local_name or os.path.basename(local_name) != local_name:
+        raise ValueError("非法文件名")
+    p = os.path.join(REFERENCE_DIR, local_name)
+    if not os.path.exists(p):
+        raise FileNotFoundError("音频文件不存在")
+    cache_path = p + ".analysis.json"
+    meta = load_json(p + ".json", {}) or {}
+    if not force:
+        cached = load_json(cache_path, None)
+        if cached and cached.get("ok"):
+            return cached
+
+    py = find_analyzer_python()
+    if not py:
+        raise RuntimeError("未找到可用于音频分析的 Python 环境（需要 librosa）")
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW，避免弹黑框
+    try:
+        proc = subprocess.run(
+            [py, ANALYZER_SCRIPT, p, meta.get("original") or local_name],
+            capture_output=True, timeout=180, env=env, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("音频分析超时")
+    out = proc.stdout.decode("utf-8", "ignore").strip()
+    err = proc.stderr.decode("utf-8", "ignore").strip()
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    result = None
+    for ln in reversed(lines):
+        if ln.lstrip().startswith("{"):
+            try:
+                result = json.loads(ln)
+                break
+            except Exception:
+                continue
+    if result is None:
+        raise RuntimeError("音频分析失败：%s" % (err[-400:] or out[-400:] or "分析器无输出"))
+    if not result.get("ok"):
+        raise RuntimeError(result.get("error") or "音频分析失败")
+    result["analyzed_at"] = datetime.now().isoformat(timespec="seconds")
+    result["local"] = local_name
+    save_json(cache_path, result)
+    return result
+
+
 def list_reference_audio():
     items = []
     for fn in os.listdir(REFERENCE_DIR):
@@ -558,6 +647,19 @@ class Handler(BaseHTTPRequestHandler):
                 save_json(os.path.join(DRAFTS_DIR, "index.json"), idx)
                 return self._send(200, {"ok": True})
 
+            if path == "/api/reference/analyze":
+                local_name = body.get("local") or body.get("name") or ""
+                if not local_name or os.path.basename(local_name) != local_name:
+                    return self._send(400, {"ok": False, "error": "非法文件名"})
+                p = os.path.join(REFERENCE_DIR, local_name)
+                if not os.path.exists(p):
+                    return self._send(404, {"ok": False, "error": "音频文件不存在"})
+                try:
+                    result = analyze_reference_audio(local_name, force=bool(body.get("force")))
+                    return self._send(200, result)
+                except Exception as e:
+                    return self._send(500, {"ok": False, "error": str(e)})
+
             if path == "/api/reference/delete":
                 name = body.get("name", "")
                 if not name or os.path.basename(name) != name:
@@ -565,9 +667,10 @@ class Handler(BaseHTTPRequestHandler):
                 p = os.path.join(REFERENCE_DIR, name)
                 if os.path.exists(p):
                     os.remove(p)
-                mp = p + ".json"
-                if os.path.exists(mp):
-                    os.remove(mp)
+                for extra in (".json", ".analysis.json"):
+                    mp = p + extra
+                    if os.path.exists(mp):
+                        os.remove(mp)
                 return self._send(200, {"ok": True})
 
             if path == "/api/generate":
