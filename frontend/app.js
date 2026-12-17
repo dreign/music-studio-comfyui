@@ -297,7 +297,7 @@ async function analyzeReference(force=false){
   const box = $("#refAnalysis");
   const btn = $("#refAnalyzeBtn");
   box.style.display = "block";
-  box.innerHTML = `<div class="ra-loading">正在分析音频的节奏、调性、音色与能量（约 5–10 秒）…</div>`;
+  box.innerHTML = `<div class="ra-loading">正在分轨分析人声/鼓组/贝斯，并测量节奏型、调性与声场（首次约 30–60 秒，之后读缓存）…</div>`;
   btn.disabled = true;
   try{
     const r = await fetch(API+"/api/reference/analyze",{
@@ -319,6 +319,7 @@ async function analyzeReference(force=false){
 function renderRefAnalysis(a){
   const f = a.features || {};
   const s = a.style || {};
+  const sh = a.sheet || null;
   const box = $("#refAnalysis");
   box.style.display = "block";
   const metrics = [
@@ -335,6 +336,30 @@ function renderRefAnalysis(a){
     `<div class="ra-bar" style="height:${Math.max(6, Math.round(v*44))}px" title="第${i+1}段 ${Math.round(v*100)}%"></div>`
   ).join("");
   const top = (s.candidates && s.candidates[0]) ? s.candidates[0].score : 0;
+  const sheetHtml = sh ? `
+    <div class="ra-sheet">
+      <div class="ra-sheet-head">
+        <span class="ra-sheet-title">风格描述</span>
+        <span class="ra-sheet-song">《${escapeHtml(sh.title||"")}》</span>
+        <button class="ra-mini" id="raCopySheet">复制描述</button>
+      </div>
+      <div class="ra-sheet-meta">
+        <span><i>时长</i><b>${escapeHtml(sh.duration||"-")}</b></span>
+        <span><i>BPM</i><b>${escapeHtml(String(sh.bpm||"-"))}</b></span>
+        <span><i>拍号</i><b>${escapeHtml(sh.meter||"-")}</b></span>
+        <span><i>调性</i><b>${escapeHtml(sh.key||"-")}</b></span>
+      </div>
+      <div class="ra-sheet-rows">
+        <div class="ra-sheet-row"><b>人声</b><p>${escapeHtml(sh.vocal||"")}</p></div>
+        <div class="ra-sheet-row"><b>编曲风格</b><p>${escapeHtml(sh.arrangement||"")}</p></div>
+        <div class="ra-sheet-row"><b>核心采样 · 节奏 Loop</b><p>${escapeHtml(sh.core_loop||"")}</p></div>
+        <div class="ra-sheet-row"><b>混音要求</b><p>${escapeHtml(sh.mixing||"")}</p></div>
+      </div>
+      <ul class="ra-sheet-points">
+        ${(sh.points||[]).map(p=>`<li><b>${escapeHtml(p.label)}</b><span>${escapeHtml(p.text)}</span></li>`).join("")}
+      </ul>
+      <div class="ra-sheet-note">${escapeHtml(sh.notes||"")}</div>
+    </div>` : `<div class="ra-desc">${escapeHtml(s.description||"")}</div>`;
   box.innerHTML = `
     <div class="ra-head">
       <div class="ra-title"><span class="ra-spark">✦</span> 风格分析
@@ -349,7 +374,7 @@ function renderRefAnalysis(a){
     <div class="ra-metrics">
       ${metrics.map(([k,v])=>`<div class="ra-metric"><span>${k}</span><b>${escapeHtml(String(v))}</b></div>`).join("")}
     </div>
-    <div class="ra-desc">${escapeHtml(s.description||"")}</div>
+    ${sheetHtml}
     <div class="ra-curve-wrap">
       <span class="ra-curve-label">能量曲线</span>
       <div class="ra-curve">${curve}</div>
@@ -374,6 +399,14 @@ function renderRefAnalysis(a){
       toast("提示词已复制","success");
     }catch(e){ toast("复制失败，请手动选择文本","error"); }
   });
+  if(sh && $("#raCopySheet")){
+    $("#raCopySheet").addEventListener("click", async ()=>{
+      try{
+        await navigator.clipboard.writeText(sh.markdown||"");
+        toast("风格描述已复制","success");
+      }catch(e){ toast("复制失败，请手动选择文本","error"); }
+    });
+  }
   $("#raReanalyze").addEventListener("click", ()=>analyzeReference(true));
 }
 async function loadReferences(){

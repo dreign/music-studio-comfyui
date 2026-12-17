@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-参考音频风格分析器（在 ComfyUI 的 Python 环境中运行，依赖 librosa / numpy / scipy）
+参考音频风格分析器 v2（在 ComfyUI 的 Python 环境中运行，依赖 librosa / numpy / scipy，可选 demucs）
 
 用法:
     <venv-python> audio_analyzer.py <audio_file> [original_name]
 输出:
-    stdout 打印一份 JSON，包含音频特征、风格判断、解读描述与可套用的风格提示词
+    stdout 打印一份 JSON，包含音频特征、风格判断、解读描述、可套用的风格提示词，
+    以及结构化的「风格描述」sheet（含可直接复制的 Markdown 文本）。
 
 分析维度:
-  BPM / 调性(大小调) / 能量 / 动态范围 / 明亮度 / 节奏规律性 /
-  打击-和声比例 / 起音密度 / 舞曲感 / 情绪倾向 / 五声性 / 能量曲线
+  基础: BPM / 拍号(估计) / 调性(大小调) / 能量 / 动态 / 明亮度 / 节奏规律性 / 舞曲感 / 五声性 / 能量曲线
+  分轨(Demucs): 人声有无与段落分布 / 人声基频(男女声倾向/音区) / 鼓组节奏型(四拍底鼓、2/4军鼓、镲片细分)
+                 / 贝斯切分 / 段落能量结构
+  混音: 频段能量分布 / 立体声宽度与低频侧向占比 / 动态范围与响度
 """
 import sys, os, json, subprocess, tempfile, warnings, math
 warnings.filterwarnings("ignore")
@@ -22,6 +25,8 @@ except Exception as e:
     print(json.dumps({"ok": False, "error": "无法导入 librosa: %s" % e}, ensure_ascii=False))
     sys.exit(0)
 
+SCHEMA = 2
+
 
 def die(msg):
     print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
@@ -32,6 +37,22 @@ def clamp(x, lo=0.0, hi=1.0):
     return max(lo, min(hi, float(x)))
 
 
+def fold_bpm(bpm):
+    while bpm > 170:
+        bpm /= 2.0
+    while bpm < 65:
+        bpm *= 2.0
+    return bpm
+
+
+def fmt_time(sec):
+    sec = max(0, int(round(float(sec))))
+    return "%d:%02d" % (sec // 60, sec % 60)
+
+
+# ----------------------------------------------------------------------------
+# 解码
+# ----------------------------------------------------------------------------
 def probe_duration(path):
     """用 ffprobe 读取音频总时长（秒），失败返回 0"""
     try:
@@ -45,8 +66,8 @@ def probe_duration(path):
 
 
 def decode_audio(path, clip_seconds=60):
-    """用 ffmpeg 截取歌曲较有代表性的中段并解码为 22050Hz 单声道 wav。
-    返回 (临时 wav 路径, 实际截取秒数, 音频总时长)。"""
+    """用 ffmpeg 截取歌曲较有代表性的中段并解码为 22050Hz 立体声 wav。
+    返回 (临时 wav 路径, 实际截取秒数, 音频总时长, 截取起点)。"""
     total = probe_duration(path)
     start = 0.0
     if total > clip_seconds + 15:
@@ -55,7 +76,7 @@ def decode_audio(path, clip_seconds=60):
     tmp_path = tmp.name
     tmp.close()
     cmd = ["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", path,
-           "-t", str(clip_seconds), "-ac", "1", "-ar", "22050", tmp_path]
+           "-t", str(clip_seconds), "-ac", "2", "-ar", "22050", tmp_path]
     try:
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
     except Exception as e:
@@ -64,9 +85,85 @@ def decode_audio(path, clip_seconds=60):
         except Exception:
             pass
         raise RuntimeError("ffmpeg 解码失败: %s" % e)
-    return tmp_path, clip_seconds, (total or clip_seconds)
+    return tmp_path, clip_seconds, (total or clip_seconds), start
 
 
+# ----------------------------------------------------------------------------
+# Demucs 分轨（人声/鼓/贝斯/其他），GPU 优先，失败返回 None
+# ----------------------------------------------------------------------------
+def separate_stems(path, total):
+    try:
+        import torch
+        import soundfile as sf
+        from demucs.pretrained import get_model
+        from demucs.apply import apply_model
+    except Exception:
+        return None
+    try:
+        use_cuda = bool(torch.cuda.is_available())
+    except Exception:
+        use_cuda = False
+    sec = 35 if use_cuda else 18
+    start = round(total * 0.30, 2) if total > sec + 20 else 0.0
+    tmp = tempfile.NamedTemporaryFile(prefix="msstem_", suffix=".wav", delete=False)
+    tmp_path = tmp.name
+    tmp.close()
+    try:
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", path, "-t", str(sec),
+             "-ac", "2", "-ar", "44100", tmp_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=90)
+        data, sr0 = sf.read(tmp_path, dtype="float32", always_2d=True)
+    except Exception:
+        return None
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+    if data.ndim != 2 or data.shape[1] < 2 or data.shape[0] < sr0 * 2:
+        return None
+    try:
+        model = get_model("htdemucs")
+        model.eval()
+    except Exception:
+        return None
+    wav = torch.from_numpy(np.ascontiguousarray(data.T.copy()))
+    ref = wav.mean(0)
+    w = (wav - ref.mean()) / (ref.std() + 1e-8)
+    out = None
+    used_dev = None
+    for dev in (["cuda", "cpu"] if use_cuda else ["cpu"]):
+        try:
+            model.to(dev)
+            with torch.no_grad():
+                res = apply_model(model, w[None].to(dev), shifts=0, split=True,
+                                  overlap=0.25, progress=False)[0]
+            out = res.detach().cpu().numpy()
+            used_dev = dev
+            break
+        except Exception:
+            out = None
+            continue
+    if out is None:
+        return None
+
+    def to_mono(x, sr_in):
+        m = x.mean(axis=0).astype(np.float32)
+        if sr_in != 22050:
+            m = librosa.resample(m, orig_sr=sr_in, target_sr=22050).astype(np.float32)
+        return m
+
+    stems = {}
+    for i, name in enumerate(model.sources):
+        stems[name] = to_mono(out[i], sr0)
+    mix_mono = to_mono(np.ascontiguousarray(data.T), sr0)
+    return {"stems": stems, "mix": mix_mono, "start": start, "seconds": sec, "device": used_dev}
+
+
+# ----------------------------------------------------------------------------
+# 调性 / 五声
+# ----------------------------------------------------------------------------
 def estimate_key(chroma_mean):
     """Krumhansl-Schmuckler 调性估计"""
     majors = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
@@ -88,8 +185,8 @@ def estimate_key(chroma_mean):
 
 def pentatonic_fit(chroma_mean):
     """五声音阶拟合度：找最匹配的五声调式，返回音阶内能量占比"""
-    major_penta = [0, 2, 4, 7, 9]   # 宫商角徵羽(大调五声)
-    minor_penta = [0, 3, 5, 7, 10]  # 小调五声
+    major_penta = [0, 2, 4, 7, 9]
+    minor_penta = [0, 3, 5, 7, 10]
     total = float(np.sum(chroma_mean) + 1e-9)
     best = 0.0
     for root in range(12):
@@ -101,11 +198,665 @@ def pentatonic_fit(chroma_mean):
     return best
 
 
+# ----------------------------------------------------------------------------
+# 人声分析（基于 Demucs 人声分轨）
+# ----------------------------------------------------------------------------
+def analyze_vocal(stems, sr=22050):
+    v = stems.get("vocals")
+    if v is None or len(v) < sr * 3:
+        return None
+    dur = len(v) / float(sr)
+    others = np.zeros(len(v), dtype=np.float32)
+    for k in ("drums", "bass", "other"):
+        s = stems.get(k)
+        if s is not None and len(s) == len(v):
+            others += s
+    n_seg = max(1, int(dur // 5))
+    act = []
+    vdbs, idbs = [], []
+    for i in range(n_seg):
+        a = v[int(i * 5 * sr):int((i + 1) * 5 * sr)]
+        b = others[int(i * 5 * sr):int((i + 1) * 5 * sr)]
+        vdb = float(20 * np.log10(np.sqrt(np.mean(a ** 2)) + 1e-9))
+        idb = float(20 * np.log10(np.sqrt(np.mean(b ** 2)) + 1e-9))
+        vdbs.append(round(vdb, 1))
+        idbs.append(round(idb, 1))
+        act.append(bool(vdb > -42.0 and (vdb - idb) > -22.0))
+    active_ratio = float(np.mean(act))
+    present = active_ratio >= 0.25
+    vocal_db = float(20 * np.log10(np.sqrt(np.mean(v ** 2)) + 1e-9))
+    inst_db = float(20 * np.log10(np.sqrt(np.mean(others ** 2)) + 1e-9))
+    e_v = float(np.mean(v ** 2))
+    e_i = float(np.mean(others ** 2))
+    info = {
+        "present": present,
+        "active_ratio": round(active_ratio, 2),
+        "vocal_db": round(vocal_db, 1),
+        "inst_db": round(inst_db, 1),
+        "energy_share": round(e_v / (e_v + e_i + 1e-12), 3),
+        "segment_db": vdbs,
+        "gender": None, "f0_median": None, "f0_low_share": None, "f0_high_share": None,
+        "voiced_frac": None, "register": None, "confidence": "low", "centroid": None,
+    }
+    if not present:
+        return info
+    # 取人声能量最高的 25 秒做基频分析
+    w = min(len(v), 25 * sr)
+    if len(v) <= w:
+        seg = v
+    else:
+        hop_s = 2 * sr
+        best_i, best_e = 0, -1.0
+        for i in range(0, len(v) - w + 1, hop_s):
+            e = float(np.mean(v[i:i + w] ** 2))
+            if e > best_e:
+                best_e, best_i = e, i
+        seg = v[best_i:best_i + w]
+    try:
+        f0, vflag, vprob = librosa.pyin(seg, fmin=65, fmax=600, sr=sr,
+                                        frame_length=2048, hop_length=512)
+        ok = np.isfinite(f0) & vflag & (vprob > 0.4)
+    except Exception:
+        ok = None
+    if ok is not None and int(ok.sum()) >= 20:
+        f0v = f0[ok]
+        frac = float(ok.sum()) / max(1, ok.size)
+        med = float(np.median(f0v))
+        low_share = float(np.mean(f0v < 180.0))
+        high_share = float(np.mean(f0v >= 215.0))
+        if med < 180.0 and low_share >= 0.55:
+            g = "male"
+        elif med >= 215.0 and high_share >= 0.60:
+            g = "female"
+        else:
+            g = "unclear"
+        info.update({
+            "gender": g,
+            "f0_median": round(med, 1),
+            "f0_low_share": round(low_share, 2),
+            "f0_high_share": round(high_share, 2),
+            "voiced_frac": round(frac, 2),
+            "register": ("中低音区" if med < 200 else ("中音区" if med < 300 else "高音区")),
+            "confidence": ("medium" if (g != "unclear" and frac >= 0.15) else "low"),
+        })
+    try:
+        info["centroid"] = int(round(float(np.mean(
+            librosa.feature.spectral_centroid(y=v, sr=sr, hop_length=512)))))
+    except Exception:
+        pass
+    return info
+
+
+# ----------------------------------------------------------------------------
+# 节奏型分析（优先用鼓/贝斯分轨，否则退回混音）
+# ----------------------------------------------------------------------------
+def analyze_rhythm(x_mix, stems, sr=22050):
+    drums = stems.get("drums") if stems else None
+    bass = stems.get("bass") if stems else None
+    src = drums if (drums is not None and len(drums) > sr * 5) else x_mix
+    if src is None or len(src) < sr * 5:
+        return None
+    dur = len(src) / float(sr)
+    hop_fast, n_fft = 256, 1024
+    onset_src = x_mix if (x_mix is not None and len(x_mix) >= sr * 5) else src
+    onset_env = librosa.onset.onset_strength(y=onset_src, sr=sr, hop_length=512)
+    try:
+        tempo, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr,
+                                               hop_length=512, units="time")
+        bpm = float(np.atleast_1d(tempo)[0])
+    except Exception:
+        return None
+    if bpm <= 0 or not math.isfinite(bpm):
+        return None
+    bpm = fold_bpm(bpm)
+    beats = np.asarray(beats, dtype=float)
+    beats = beats[(beats > 0.4) & (beats < dur - 0.4)]
+    if len(beats) < 8:
+        return None
+    P = float(np.median(np.diff(beats)))
+    if not (0.25 <= P <= 1.2):
+        P = 60.0 / bpm
+
+    S = np.abs(librosa.stft(src, n_fft=n_fft, hop_length=hop_fast))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    Pw = S ** 2
+
+    def flux(lo, hi):
+        e = Pw[(freqs >= lo) & (freqs < hi)].sum(axis=0)
+        le = np.log1p(500.0 * e)
+        return np.maximum(np.diff(le, prepend=le[:1]), 0.0)
+
+    def norm(e):
+        return e / (np.percentile(e, 97) + 1e-9)
+
+    kick = norm(flux(30, 110))
+    snare = norm(0.45 * flux(170, 420) + 0.55 * flux(1800, 5500))
+    hat = norm(flux(6000, 11000))
+    fps = sr / float(hop_fast)
+
+    def sample(env, t, win):
+        c = int(round(t * fps))
+        w = max(1, int(round(win * fps)))
+        lo = max(0, c - w)
+        hi = min(len(env), c + w + 1)
+        if hi <= lo:
+            return 0.0
+        return float(env[lo:hi].max())
+
+    def mean_at(env, times, win):
+        if len(times) == 0:
+            return 0.0
+        return float(np.mean([sample(env, t, win) for t in times]))
+
+    k0 = np.array([sample(kick, t, 0.04) for t in beats])
+    s0 = np.array([sample(snare, t, 0.04) for t in beats])
+    h0_arr = np.array([sample(hat, t, 0.04) for t in beats])
+    k_cov = float(np.mean(k0 > 0.35))
+    k0m = float(np.mean(k0))
+    k25 = mean_at(kick, beats + 0.25 * P, 0.03)
+    k50 = mean_at(kick, beats + 0.5 * P, 0.03)
+    k75 = mean_at(kick, beats + 0.75 * P, 0.03)
+    four = bool(k_cov >= 0.70 and k0m > 1.5 * max(k50, 0.12) and k0m > 1.6 * max(k25, 0.08))
+
+    s_even = float(np.mean(s0[0::2])) if len(s0[0::2]) else 0.0
+    s_odd = float(np.mean(s0[1::2])) if len(s0[1::2]) else 0.0
+    sn_ratio = max(s_even, s_odd) / (min(s_even, s_odd) + 0.03)
+    backbeat = bool(sn_ratio >= 1.18 and max(s_even, s_odd) >= 0.35)
+
+    h0v = float(np.mean(h0_arr))
+    h25 = mean_at(hat, beats + 0.25 * P, 0.03)
+    h50 = mean_at(hat, beats + 0.5 * P, 0.03)
+    h75 = mean_at(hat, beats + 0.75 * P, 0.03)
+    hat16 = (h25 + h75) / (h0v + h50 + 1e-6)
+    if hat16 >= 0.22:
+        hat_kind = "sixteenth"
+    elif hat16 >= 0.10:
+        hat_kind = "mixed"
+    elif h50 > 1.15 * h0v and h50 > 0.25:
+        hat_kind = "offbeat8th"
+    else:
+        hat_kind = "sparse"
+
+    # 贝斯
+    bass_info = None
+    bmode = None
+    if bass is not None and len(bass) > sr * 3:
+        Sb = np.abs(librosa.stft(bass, n_fft=2048, hop_length=hop_fast))
+        fb = librosa.fft_frequencies(sr=sr, n_fft=2048)
+        be = Sb[(fb >= 40) & (fb < 250)].sum(axis=0)
+        ble = np.log1p(1000.0 * be)
+        b_env = np.maximum(np.diff(ble, prepend=ble[:1]), 0.0)
+        b_env = b_env / (np.percentile(b_env, 97) + 1e-9)
+        b_on = mean_at(b_env, beats, 0.035)
+        b_q = mean_at(b_env, beats + 0.25 * P, 0.03)
+        b_h = mean_at(b_env, beats + 0.5 * P, 0.035)
+        b_t = mean_at(b_env, beats + 0.75 * P, 0.03)
+        sync = (b_q + b_h + b_t) / (3.0 * (b_on + 1e-6))
+        bass_info = {"on": round(b_on, 2), "sync_ratio": round(float(sync), 2),
+                     "level_db": round(float(20 * np.log10(np.sqrt(np.mean(bass ** 2)) + 1e-9)), 1)}
+        if sync >= 0.85:
+            bmode = "syncopated"
+        elif sync >= 0.60:
+            bmode = "loose"
+        else:
+            bmode = "straight"
+
+    # 拍号（拍级特征滞后相关，4/4 先验）
+    feat = np.stack([k0, s0, h0_arr], axis=1)
+
+    def lagcorr(L):
+        if len(feat) <= L + 4:
+            return 0.0
+        return float(np.corrcoef(feat[:-L].ravel(), feat[L:].ravel())[0, 1])
+
+    c3, c4 = lagcorr(3), lagcorr(4)
+    if c3 > c4 + 0.15 and c3 > 0.25:
+        meter, meter_conf = "3/4", "medium"
+    elif c4 > c3 + 0.08:
+        meter, meter_conf = "4/4", "medium"
+    else:
+        meter, meter_conf = "4/4", "low"
+
+    return {
+        "source": "stems" if drums is not None else "mix",
+        "bpm": round(float(bpm), 1), "beat_period": round(P, 3), "n_beats": int(len(beats)),
+        "four_on_floor": four, "kick_coverage": round(k_cov, 2),
+        "kick_on": round(k0m, 2), "kick_q": round(k25, 2), "kick_off": round(k50, 2), "kick_3q": round(k75, 2),
+        "snare_backbeat": backbeat, "snare_back_ratio": round(float(sn_ratio), 2),
+        "hat_on": round(h0v, 2), "hat_q": round(h25, 2), "hat_half": round(h50, 2), "hat_3q": round(h75, 2),
+        "hat_16_ratio": round(float(hat16), 2), "hat_kind": hat_kind,
+        "bass_mode": bmode, "bass": bass_info,
+        "meter": meter, "meter_confidence": meter_conf,
+        "lag_c3": round(c3, 2), "lag_c4": round(c4, 2),
+    }
+
+
+# ----------------------------------------------------------------------------
+# 结构（能量分段 + 鼓组骤停检测），时间均换算为全曲绝对时间
+# ----------------------------------------------------------------------------
+def _seg_per_sec(vec, fps, n_sec):
+    out = []
+    for i in range(n_sec):
+        a = int(i * fps)
+        b = int((i + 1) * fps)
+        if a >= len(vec):
+            out.append(0.0)
+        else:
+            out.append(float(np.mean(vec[a:min(b, len(vec))])))
+    return np.array(out)
+
+
+def analyze_structure(rms_db, S, sr, hop, abs_offset=0.0, stems=None, drums_abs_offset=0.0):
+    fps = sr / float(hop)
+    dur = len(rms_db) / fps
+    n_sec = int(dur)
+    if n_sec < 8:
+        return None
+    sec_db = _seg_per_sec(rms_db, fps, n_sec)
+    k = np.ones(3) / 3.0
+    sm = np.convolve(sec_db, k, mode="same")
+    med = float(np.median(sm))
+    p10, p90 = np.percentile(sm, [10, 90])
+    spread = float(p90 - p10)
+    cen = librosa.feature.spectral_centroid(S=S, sr=sr)[0]
+    sec_cen = _seg_per_sec(cen, fps, n_sec)
+
+    flat = spread < 2.5
+    sections = []
+    summary = ""
+    if flat:
+        summary = ("能量分布很平稳（每秒能量波动约 %.1f dB），动态压缩明显；"
+                   "未出现明显的段落能量落差" % spread)
+    else:
+        hi_thr = med + 0.25 * spread
+        lo_thr = med - 0.35 * spread
+        labs = ["H" if v > hi_thr else ("L" if v < lo_thr else "M") for v in sm]
+        runs = []
+        st = 0
+        for i in range(1, len(labs) + 1):
+            if i == len(labs) or labs[i] != labs[st]:
+                runs.append([labs[st], st, i])
+                st = i
+        # 合并过短片段（<4s），反复迭代
+        changed = True
+        while changed and len(runs) > 1:
+            changed = False
+            for idx, r in enumerate(runs):
+                if r[2] - r[1] < 4:
+                    if idx == 0:
+                        nb = 1
+                    elif idx == len(runs) - 1:
+                        nb = idx - 1
+                    else:
+                        left_len = runs[idx - 1][2] - runs[idx - 1][1]
+                        right_len = runs[idx + 1][2] - runs[idx + 1][1]
+                        nb = idx - 1 if left_len >= right_len else idx + 1
+                    a, b = min(idx, nb), max(idx, nb)
+                    new = [runs[nb][0], min(runs[a][1], r[1]), max(runs[b][2], r[2])]
+                    runs[a:b + 1] = [new]
+                    changed = True
+                    break
+        # 合并相邻同标签
+        merged = []
+        for r in runs:
+            if merged and merged[-1][0] == r[0]:
+                merged[-1][2] = r[2]
+            else:
+                merged.append(r)
+        names = {"H": "高能段（全开）", "L": "低能段（收束）", "M": "中能段"}
+        parts = []
+        for r in merged:
+            s0 = abs_offset + r[1]
+            s1 = abs_offset + r[2]
+            sections.append({"start": fmt_time(s0), "end": fmt_time(s1), "level": r[0],
+                             "db": round(float(sec_db[r[1]:r[2]].mean()), 1)})
+            parts.append("%s–%s %s" % (fmt_time(s0), fmt_time(s1), names[r[0]]))
+        summary = " → ".join(parts)
+        # 低能段是否伴随高频衰减（低通滤波感）
+        low_runs = [r for r in merged if r[0] == "L"]
+        high_runs = [r for r in merged if r[0] == "H"]
+        if low_runs and high_runs:
+            lc = float(np.mean([sec_cen[r[1]:r[2]].mean() for r in low_runs]))
+            hc = float(np.mean([sec_cen[r[1]:r[2]].mean() for r in high_runs]))
+            if lc < 0.82 * hc:
+                summary += "；低能段高频明显衰减（类似低通滤波/收薄编配）"
+
+    # 鼓组骤停 / 退出检测（基于鼓分轨）
+    drum_drop = None
+    if stems and stems.get("drums") is not None:
+        dr = stems["drums"]
+        d_n_sec = int(len(dr) / 22050)
+        if d_n_sec >= 8:
+            d_sec = _seg_per_sec(librosa.feature.rms(y=dr, hop_length=512)[0], 22050 / 512.0, d_n_sec)
+            d_med = float(np.median(d_sec))
+            if d_med > 1e-4:
+                low = d_sec < 0.35 * d_med
+                st = None
+                for i in range(len(low) + 1):
+                    cur = bool(low[i]) if i < len(low) else False
+                    if cur and st is None:
+                        st = i
+                    elif not cur and st is not None:
+                        if i - st >= 1:
+                            drum_drop = (drums_abs_offset + st, drums_abs_offset + i)
+                        st = None
+
+    return {
+        "summary": summary,
+        "sections": sections,
+        "flat": bool(flat),
+        "spread_db": round(spread, 1),
+        "abs_start": round(abs_offset, 1),
+        "drum_drop": ({"start": fmt_time(drum_drop[0]), "end": fmt_time(drum_drop[1])} if drum_drop else None),
+    }
+
+
+# ----------------------------------------------------------------------------
+# 结构化「风格描述」生成
+# ----------------------------------------------------------------------------
+GENRE_NAME = {
+    "电子舞曲": "电子舞曲", "流行": "流行", "抒情慢歌": "抒情慢歌", "民谣 / 原声": "民谣/原声",
+    "国风 / 古风": "国风/古风", "说唱 / Hip-Hop": "说唱/Hip-Hop", "R&B": "R&B", "摇滚": "摇滚",
+    "史诗 / 电影感": "史诗/电影感配乐", "轻音乐 / 氛围": "氛围/轻音乐", "清新 / 轻快流行": "清新轻快流行",
+}
+
+
+def genre_title(label, energy_score):
+    if label == "电子舞曲":
+        return "活力电子舞曲" if energy_score >= 58 else "电子舞曲"
+    if label == "流行":
+        return "现代流行" if energy_score >= 50 else "抒情流行"
+    if label == "国风 / 古风":
+        return "国风/古风"
+    return GENRE_NAME.get(label, label)
+
+
+def build_vocal_text(vi):
+    if vi is None:
+        return "未能进行人声分轨（Demucs 不可用），无法判断人声有无与类型。"
+    if not vi.get("present"):
+        return ("未检测到明显人声：人声分轨能量 %.1f dB，远低于伴奏 %.1f dB，判断为纯器乐/纯伴奏。"
+                % (vi["vocal_db"], vi["inst_db"]))
+    ar = vi.get("active_ratio") or 0
+    cont = "持续出现人声" if ar >= 0.75 else ("间歇出现人声（部分段落为纯器乐）" if ar >= 0.35 else "仅少量人声或人声点缀")
+    g = vi.get("gender")
+    med = vi.get("f0_median")
+    reg = vi.get("register") or ""
+    if g == "male" and med:
+        gtxt = "估计为男声（%s，基频中位数约 %.0f Hz）" % (reg, med)
+    elif g == "female" and med:
+        gtxt = "估计为女声（%s，基频中位数约 %.0f Hz）" % (reg, med)
+    elif med:
+        gtxt = "人声类型不确定（基频中位数约 %.0f Hz）" % med
+    else:
+        gtxt = "人声类型不确定"
+    return "分析片段内%s，%s；人声约占混音能量的 %d%%。" % (
+        cont, gtxt, round((vi.get("energy_share") or 0) * 100))
+
+
+def build_arrangement(label, rhythm, f, pent):
+    e = f["energy"]
+    cen = f["spectral_centroid_hz"]
+    ac = f["acoustic_score"]
+    parts = [genre_title(label, e) + "。"]
+    if rhythm:
+        rc = []
+        if rhythm["four_on_floor"]:
+            rc.append("四四拍底鼓落在每一拍、坚实有力")
+        elif rhythm["kick_coverage"] >= 0.6 and rhythm["kick_on"] > 1.15 * rhythm["kick_off"]:
+            rc.append("底鼓稳踩拍点，但非严格四拍（带切分变化）")
+        elif rhythm["kick_coverage"] >= 0.6:
+            rc.append("底鼓与军鼓交替支撑律动")
+        else:
+            rc.append("底鼓以错拍/切分型为主")
+        if rhythm["snare_backbeat"]:
+            rc.append("军鼓/拍手落在第 2、4 拍")
+        hk = rhythm["hat_kind"]
+        if hk == "sixteenth":
+            rc.append("开闭镲以十六分音符贯穿，提供速度感")
+        elif hk == "mixed":
+            rc.append("踩镲以八分与十六分混合推进")
+        elif hk == "offbeat8th":
+            rc.append("八分反拍开镲推动律动")
+        else:
+            rc.append("镲片使用较克制")
+        bm = rhythm.get("bass_mode")
+        if bm == "syncopated":
+            rc.append("切分贝斯与底鼓紧咬形成 Groove")
+        elif bm == "loose":
+            rc.append("贝斯偶有反拍切分")
+        elif bm == "straight":
+            rc.append("贝斯贴合底鼓行进")
+        parts.append("，".join(rc) + "。")
+    if cen > 2200:
+        timbre = "主奏音色明亮、高频有攻击性"
+    elif cen > 1400:
+        timbre = "音色明亮度适中、中频饱满"
+    else:
+        timbre = "音色偏暗、以中低频为主"
+    if ac < 45:
+        tex = "整体电子合成质感强"
+    elif ac > 68:
+        tex = "原声乐器质感明显"
+    else:
+        tex = "电子与原声混合质感"
+    tail = timbre + "，" + tex
+    if pent > 0.78:
+        tail += "；旋律呈明显五声音阶色彩（拟合度 %d%%）" % round(pent * 100)
+    elif pent > 0.72:
+        tail += "；旋律带一定五声倾向"
+    parts.append(tail + "。")
+    return "".join(parts)
+
+
+def build_core_loop(rhythm, regularity):
+    if not rhythm:
+        return "未能从混音中提取稳定的节奏 Loop（律动较自由或以声学编配为主）。"
+    elems = []
+    if rhythm["four_on_floor"]:
+        elems.append("四拍底鼓")
+    elif rhythm["kick_coverage"] >= 0.6:
+        elems.append("底鼓")
+    else:
+        elems.append("切分底鼓")
+    if rhythm["snare_backbeat"]:
+        elems.append("2/4 拍军鼓")
+    elems.append({"sixteenth": "十六分开闭镲", "mixed": "八分/十六分踩镲",
+                  "offbeat8th": "八分反拍开镲", "sparse": "稀疏镲片"}[rhythm["hat_kind"]])
+    bm = rhythm.get("bass_mode")
+    if bm == "syncopated":
+        elems.append("切分贝斯")
+    elif bm == "loose":
+        elems.append("反拍贝斯")
+    elif bm == "straight":
+        elems.append("跟拍贝斯")
+    txt = "＋".join(elems) + "构成"
+    txt += ("全程反复沿用的不变骨架" if regularity >= 0.62 else "主要循环骨架")
+    txt += "，各段落沿用同一律动型。"
+    return txt
+
+
+def build_mixing(bands, stereo, f):
+    low_total = bands["sub"] + bands["bass"]
+    if low_total >= 0.45:
+        low_s = "低频突出（20–150Hz 能量占 %d%%）" % round(low_total * 100)
+    elif low_total >= 0.33:
+        low_s = "低频充足（20–150Hz 占 %d%%）" % round(low_total * 100)
+    elif low_total >= 0.22:
+        low_s = "低频适中（20–150Hz 占 %d%%）" % round(low_total * 100)
+    else:
+        low_s = "低频偏薄（20–150Hz 仅占 %d%%）" % round(low_total * 100)
+    if stereo:
+        lsr = stereo["low_side_ratio"]
+        if lsr <= 0.10:
+            low_s += "，低频居中干净"
+        elif lsr >= 0.22:
+            low_s += "，低频略偏宽、声场稍显松散"
+        corr = stereo["corr"]
+        if corr < 0.55:
+            st = "立体声声场宽阔，乐器左右分离明显"
+        elif corr < 0.78:
+            st = "立体声声场宽度适中"
+        else:
+            st = "立体声偏集中/偏窄（左右相关度 %.2f），现代电子感略弱" % corr
+    else:
+        st = "单声道素材，无声场宽度信息"
+    dr = f["dynamic_range_db"]
+    if dr < 4.5:
+        dyn = "动态压缩充分、整体响度饱满（动态范围约 %.1f dB），冲击力强" % dr
+    elif dr < 8.0:
+        dyn = "动态收放适中（动态范围约 %.1f dB）" % dr
+    else:
+        dyn = "保留较大动态起伏（动态范围约 %.1f dB），段落对比明显" % dr
+    return "%s；%s；%s。" % (low_s, st, dyn)
+
+
+def build_bullets(primary, top3, f, rhythm, vocal_info, structure, stereo, pent):
+    pts = {}
+    # 1) 人声
+    if vocal_info is None:
+        pts["人声"] = "未能进行人声分轨，无法判断人声类型与出现位置。"
+    elif not vocal_info.get("present"):
+        pts["人声"] = "纯器乐/无主唱人声（人声分轨能量 %.1f dB，低于伴奏 %.1f dB）。" % (
+            vocal_info["vocal_db"], vocal_info["inst_db"])
+    else:
+        ar = vocal_info.get("active_ratio") or 0
+        cont = "持续出现" if ar >= 0.75 else ("间歇出现" if ar >= 0.35 else "少量点缀")
+        g = vocal_info.get("gender")
+        med = vocal_info.get("f0_median")
+        reg = vocal_info.get("register") or ""
+        if g == "male" and med:
+            gtxt = "估计为男声（%s，基频中位约 %.0f Hz）" % (reg, med)
+        elif g == "female" and med:
+            gtxt = "估计为女声（%s，基频中位约 %.0f Hz）" % (reg, med)
+        elif med:
+            gtxt = "人声类型不确定（基频中位约 %.0f Hz）" % med
+        else:
+            gtxt = "人声类型不确定"
+        pts["人声"] = "分析片段内%s，%s；人声约占混音能量 %d%%，混音位置居中。" % (
+            cont, gtxt, round((vocal_info.get("energy_share") or 0) * 100))
+    # 2) 律动
+    if rhythm:
+        if rhythm["four_on_floor"]:
+            ktxt = "four-on-the-floor 四拍底鼓"
+        elif rhythm["kick_coverage"] >= 0.6 and rhythm["kick_on"] > 1.15 * rhythm["kick_off"]:
+            ktxt = "底鼓稳踩拍点（带切分变化）"
+        elif rhythm["kick_coverage"] >= 0.6:
+            ktxt = "底鼓与军鼓交替"
+        else:
+            ktxt = "错拍/切分底鼓"
+        seg = "约 %d BPM、%s；%s" % (round(f["bpm"]), rhythm["meter"], ktxt)
+        if rhythm["snare_backbeat"]:
+            seg += "＋第 2、4 拍军鼓"
+        hk_txt = {"sixteenth": "十六分开闭镲", "mixed": "八分/十六分踩镲",
+                  "offbeat8th": "八分反拍开镲", "sparse": "稀疏镲片"}[rhythm["hat_kind"]]
+        seg += "＋" + hk_txt
+        if rhythm.get("bass_mode") == "syncopated":
+            seg += "＋切分贝斯"
+        reg = f["rhythm_regularity"]
+        seg += "；节奏%s，舞曲感 %d 分。" % (
+            "规整稳定" if reg >= 0.62 else ("较稳" if reg >= 0.45 else "较自由"), f["danceability"])
+        pts["律动"] = seg
+    else:
+        pts["律动"] = "约 %d BPM；未能提取清晰鼓型。" % round(f["bpm"])
+    # 3) 结构
+    if structure:
+        st = structure["summary"]
+        dd = structure.get("drum_drop")
+        if dd:
+            st += "；鼓组在 %s–%s 短暂退出（疑似 Break/留白）" % (dd["start"], dd["end"])
+        st += "。"
+        pts["结构"] = st
+    else:
+        pts["结构"] = f.get("curve_summary", "能量分布平稳") + "。"
+    # 4) 色彩
+    cen = f["spectral_centroid_hz"]
+    if cen > 2200:
+        tone = "明亮偏电子"
+    elif cen > 1400:
+        tone = "温暖平衡"
+    else:
+        tone = "低沉厚实"
+    ac = f["acoustic_score"]
+    if ac < 45:
+        tex = "电子合成质感强"
+    elif ac > 68:
+        tex = "原声乐器质感明显"
+    else:
+        tex = "电子与原声混合质感"
+    s = "整体音色%s，%s" % (tone, tex)
+    if pent > 0.78:
+        s += "；五声音阶拟合度 %d%%，东方/国风旋律色彩明显" % round(pent * 100)
+    elif pent > 0.72:
+        s += "；带一定五声旋律倾向（拟合度 %d%%）" % round(pent * 100)
+    s += "；%s。" % ("小调色彩，氛围更内敛偏暗" if f["mode"] == "minor" else "大调色彩，整体更明亮")
+    if stereo:
+        s += "声场%s。" % ("宽阔" if stereo["corr"] < 0.55 else ("适中" if stereo["corr"] < 0.78 else "偏集中"))
+    if top3 and len(top3) > 1 and (top3[0]["score"] - top3[1]["score"]) < 14:
+        s += "风格以%s为主，兼有%s质感。" % (primary["label"], GENRE_NAME.get(top3[1]["label"], top3[1]["label"]))
+    pts["色彩"] = s
+    return [
+        {"label": "人声", "text": pts["人声"]},
+        {"label": "律动", "text": pts["律动"]},
+        {"label": "结构", "text": pts["结构"]},
+        {"label": "色彩", "text": pts["色彩"]},
+    ]
+
+
+def build_sheet(title, duration, bpm, key_name, primary, top3, f, rhythm, vocal_info,
+                structure, stereo, bands, pent):
+    meter = rhythm["meter"] if rhythm else "4/4"
+    vocal = build_vocal_text(vocal_info)
+    arrangement = build_arrangement(primary["label"], rhythm, f, pent)
+    core_loop = build_core_loop(rhythm, f["rhythm_regularity"])
+    mixing = build_mixing(bands, stereo, f)
+    points = build_bullets(primary, top3, f, rhythm, vocal_info, structure, stereo, pent)
+    notes = ("注：时长、BPM、调性、频段分布、声场宽度、节奏型与人声分轨为音频信号实测/估计；"
+             "拍号与人声类型为算法估计，结构标签为能量分段推断。Auto-Tune、烟嗓、和声叠层、"
+             "民族乐器或具体采样等制作细节无法从混音中可靠识别，建议试听后人工补充。")
+    md_lines = [
+        "## 风格描述",
+        "**歌名**：《%s》" % title,
+        "**时长**：%s" % fmt_time(duration),
+        "**BPM**：%d｜**拍号**：%s｜**调性**：%s" % (int(round(bpm)), meter, key_name),
+        "**人声**：%s" % vocal,
+        "**编曲风格**：%s" % arrangement,
+        "**核心采样/节奏Loop（全曲复用）**：%s" % core_loop,
+        "**混音要求**：%s" % mixing,
+        "",
+    ]
+    for p in points:
+        md_lines.append("- **%s**：%s" % (p["label"], p["text"]))
+    md_lines += ["", "> " + notes]
+    markdown = "\n".join(md_lines)
+    return {
+        "title": title,
+        "duration": fmt_time(duration),
+        "bpm": int(round(bpm)),
+        "meter": meter,
+        "key": key_name,
+        "vocal": vocal,
+        "arrangement": arrangement,
+        "core_loop": core_loop,
+        "mixing": mixing,
+        "points": points,
+        "notes": notes,
+        "markdown": markdown,
+        "vocal_info": vocal_info,
+        "structure": structure,
+        "rhythm": rhythm,
+        "stereo": stereo,
+    }
+
+
+# ----------------------------------------------------------------------------
+# 主流程
+# ----------------------------------------------------------------------------
 def analyze(path, original_name=""):
     wav_path = None
     try:
-        wav_path, clip_len, total_dur = decode_audio(path, clip_seconds=60)
-        y, sr = librosa.load(wav_path, sr=22050, mono=True)
+        wav_path, clip_len, total_dur, clip_start = decode_audio(path, clip_seconds=60)
+        y, sr = librosa.load(wav_path, sr=22050, mono=False)
     except Exception as e:
         raise RuntimeError("读取音频失败: %s" % e)
     finally:
@@ -115,14 +866,64 @@ def analyze(path, original_name=""):
             except Exception:
                 pass
 
-    dur = float(len(y)) / sr
+    # ---- 立体声 / 单声道 ----
+    stereo_arr = None
+    if y.ndim == 2 and y.shape[0] >= 2:
+        left, right = y[0], y[1]
+        mid = (left + right) / 2.0
+        side = (left - right) / 2.0
+        stereo_arr = (left, right, side)
+    else:
+        mid = y[0] if y.ndim == 2 else y
+        side = None
+    mid = np.ascontiguousarray(mid, dtype=np.float32)
+
+    dur = float(len(mid)) / sr
     duration = float(total_dur or dur)
     if dur < 2.0:
         raise RuntimeError("音频过短（不足 2 秒），无法分析")
 
+    # ---- STFT（频段 / 频谱特征共用）----
+    hop = 512
+    n_fft = 2048
+    S_amp = np.abs(librosa.stft(mid, n_fft=n_fft, hop_length=hop))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    Pw = S_amp ** 2
+
+    # ---- 立体声指标 ----
+    stereo_info = None
+    if stereo_arr is not None:
+        left, right, side = stereo_arr
+        e_mid = float(np.mean(mid.astype(np.float64) ** 2))
+        e_side = float(np.mean(side.astype(np.float64) ** 2))
+        corr = float(np.corrcoef(left, right)[0, 1])
+        if not math.isfinite(corr):
+            corr = 1.0
+        S_side = np.abs(librosa.stft(np.ascontiguousarray(side, dtype=np.float32),
+                                     n_fft=n_fft, hop_length=hop)) ** 2
+        lowm = (freqs >= 20) & (freqs < 140)
+        low_mid_e = float(Pw[lowm].sum())
+        low_side_e = float(S_side[lowm].sum())
+        low_side_ratio = low_side_e / (low_mid_e + low_side_e + 1e-12)
+        stereo_info = {
+            "corr": round(corr, 3),
+            "side_ratio": round(e_side / (e_mid + e_side + 1e-12), 3),
+            "low_side_ratio": round(low_side_ratio, 3),
+            "width_score": int(round(100 * clamp((1.0 - corr) / 0.8))),
+        }
+
+    # ---- 频段能量占比 ----
+    tot_e = float(Pw.sum()) + 1e-12
+    band_defs = {"sub": (20, 60), "bass": (60, 150), "lowmid": (150, 500),
+                 "mid": (500, 2000), "high": (2000, 6000), "air": (6000, 11000)}
+    bands = {}
+    for k, (lo, hi) in band_defs.items():
+        m = (freqs >= lo) & (freqs < hi)
+        bands[k] = round(float(Pw[m].sum()) / tot_e, 3)
+
     # ---- 和声/打击分离 ----
     try:
-        y_h, y_p = librosa.effects.hpss(y)
+        y_h, y_p = librosa.effects.hpss(mid)
         e_h = float(np.mean(y_h ** 2))
         e_p = float(np.mean(y_p ** 2))
         harmonic_ratio = e_h / (e_h + e_p + 1e-12)
@@ -131,14 +932,13 @@ def analyze(path, original_name=""):
         harmonic_ratio, percussive_ratio = 0.75, 0.25
 
     # ---- 响度与动态 ----
-    hop = 512
-    rms = librosa.feature.rms(y=y, hop_length=hop)[0]
+    rms = librosa.feature.rms(y=mid, hop_length=hop)[0]
     rms_db = 20.0 * np.log10(np.maximum(rms, 1e-9))
     loudness_db = float(np.mean(rms_db))
     dyn_range = float(np.percentile(rms_db, 95) - np.percentile(rms_db, 10))
 
     # ---- 节奏 ----
-    onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+    onset_env = librosa.onset.onset_strength(y=mid, sr=sr, hop_length=hop)
     try:
         tempo_raw, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=hop, units="time")
         bpm = float(np.atleast_1d(tempo_raw)[0])
@@ -146,11 +946,7 @@ def analyze(path, original_name=""):
         bpm, beats = 0.0, np.array([])
     if bpm <= 0 or not math.isfinite(bpm):
         bpm = 100.0
-    # 折叠到常见区间，避免倍速/半速误判
-    while bpm > 170:
-        bpm /= 2.0
-    while bpm < 65:
-        bpm *= 2.0
+    bpm = fold_bpm(bpm)
 
     beats = np.asarray(beats, dtype=float)
     if len(beats) >= 4:
@@ -159,7 +955,6 @@ def analyze(path, original_name=""):
         regularity = clamp(1.0 - cv * 2.2)
     else:
         regularity = 0.3
-    # 拍点是否落在强起音上
     beat_frames = librosa.time_to_frames(beats, sr=sr, hop_length=hop) if len(beats) else np.array([], dtype=int)
     env_mean = float(np.mean(onset_env) + 1e-9)
     if len(beat_frames):
@@ -168,17 +963,17 @@ def analyze(path, original_name=""):
     else:
         beat_strength = 0.4
 
-    onsets = librosa.onset.onset_detect(y=y, sr=sr, hop_length=hop, units="time", backtrack=True)
+    onsets = librosa.onset.onset_detect(y=mid, sr=sr, hop_length=hop, units="time", backtrack=True)
     onset_rate = float(len(onsets)) / max(dur, 1e-6)
 
     # ---- 频谱特征 ----
-    centroid = float(np.mean(librosa.feature.spectral_centroid(y=y, sr=sr, hop_length=hop)))
+    centroid = float(np.mean(librosa.feature.spectral_centroid(S=S_amp, sr=sr)))
     try:
-        rolloff = float(np.mean(librosa.feature.spectral_rolloff(y=y, sr=sr, hop_length=hop, roll_percent=0.85)))
+        rolloff = float(np.mean(librosa.feature.spectral_rolloff(S=S_amp, sr=sr, roll_percent=0.85)))
     except Exception:
         rolloff = centroid * 2.0
-    flatness = float(np.mean(librosa.feature.spectral_flatness(y=y, hop_length=hop)))
-    zcr = float(np.mean(librosa.feature.zero_crossing_rate(y=y, hop_length=hop)))
+    flatness = float(np.mean(librosa.feature.spectral_flatness(S=S_amp)))
+    zcr = float(np.mean(librosa.feature.zero_crossing_rate(y=mid, hop_length=hop)))
 
     # ---- 调性 ----
     try:
@@ -200,7 +995,7 @@ def analyze(path, original_name=""):
     energy_curve = [round(clamp(v / mx), 2) for v in seg_rms]
 
     # ---- 派生指标（0~100）----
-    loud_norm = clamp((loudness_db - (-34.0)) / 22.0)        # -34dB..-12dB
+    loud_norm = clamp((loudness_db - (-34.0)) / 22.0)
     tempo_norm = clamp((bpm - 60.0) / 100.0)
     bright_norm = clamp((centroid - 700.0) / 4000.0)
     onset_norm = clamp(onset_rate / 5.0)
@@ -217,7 +1012,6 @@ def analyze(path, original_name=""):
                                    + 0.20 * (1.0 - clamp(centroid / 3500.0)))
 
     # ---- 风格候选打分 ----
-    # 每项: (标签, 英文风格短语, 命中权重和, 得分)
     candidates = []
 
     def add(label, phrase, raw, max_raw):
@@ -274,7 +1068,7 @@ def analyze(path, original_name=""):
     add("民谣 / 原声", "acoustic folk, fingerpicked acoustic guitar, natural warm timbre, "
                     "gentle tempo, storytelling mood", r, 7.0)
 
-    # 5. 国风 / 古风（五声性 + 原声 + 慢中速）
+    # 5. 国风 / 古风
     r = 0.0
     r += 2.2 if pent > 0.80 else (1.2 if pent > 0.74 else 0.0)
     r += 1.0 if harmonic_ratio > 0.76 else 0.0
@@ -358,11 +1152,11 @@ def analyze(path, original_name=""):
     primary = candidates[0]
     top3 = candidates[:3]
 
-    # 去重：若第二名极其接近第一名，也在描述中提及
     # ---- 生成英文风格提示词 ----
     key_name = "%s %s" % (key_root, key_mode)
     bright_word = "bright" if centroid > 2200 else ("warm" if centroid > 1300 else "soft dark")
-    perc_word = "prominent punchy drums" if percussive_ratio > 0.36 else ("light drums" if percussive_ratio < 0.24 else "steady drums")
+    perc_word = "prominent punchy drums" if percussive_ratio > 0.36 else (
+        "light drums" if percussive_ratio < 0.24 else "steady drums")
     energy_word = "high-energy" if energy_score > 65 else ("mid-energy" if energy_score > 42 else "low-energy, calm")
     pent_word = ", pentatonic melody" if pent > 0.76 else ""
     extra = []
@@ -403,7 +1197,6 @@ def analyze(path, original_name=""):
            int(round(valence_score)), mood_desc)
     )
 
-    # 结构/能量走向描述
     first_half = float(np.mean(energy_curve[:4]))
     second_half = float(np.mean(energy_curve[4:]))
     if second_half > first_half + 0.12:
@@ -413,7 +1206,6 @@ def analyze(path, original_name=""):
     else:
         curve_desc = "整体能量分布较平稳"
 
-    # 标签
     tags = [c["label"] for c in top3 if c["score"] >= max(38, primary["score"] - 28)]
     feature_tags = []
     feature_tags.append("高能量" if energy_score > 65 else ("舒缓" if energy_score < 42 else "中等能量"))
@@ -446,11 +1238,59 @@ def analyze(path, original_name=""):
         "pentatonic_fit": round(pent, 2),
         "energy_curve": energy_curve,
         "curve_summary": curve_desc,
+        "bands": bands,
+        "stereo": stereo_info,
     }
+
+    # ---- Demucs 分轨（人声 / 鼓 / 贝斯）----
+    stem_info = None
+    rhythm = None
+    vocal_info = None
+    structure = None
+    try:
+        stem_info = separate_stems(path, duration)
+    except Exception:
+        stem_info = None
+    if stem_info is not None:
+        stems = stem_info["stems"]
+        try:
+            vocal_info = analyze_vocal(stems)
+        except Exception:
+            vocal_info = None
+        try:
+            rhythm = analyze_rhythm(stem_info["mix"], stems)
+        except Exception:
+            rhythm = None
+    if rhythm is None:
+        try:
+            rhythm = analyze_rhythm(mid, None)
+        except Exception:
+            rhythm = None
+    try:
+        structure = analyze_structure(
+            rms_db, S_amp, sr, hop, abs_offset=clip_start,
+            stems=(stem_info["stems"] if stem_info else None),
+            drums_abs_offset=(stem_info["start"] if stem_info else 0.0))
+    except Exception:
+        structure = None
+
+    # BPM 以节奏分析的拍点为准（更精确），否则用 beat_track 结果
+    if rhythm and rhythm.get("bpm"):
+        bpm = float(rhythm["bpm"])
+        features["bpm"] = round(bpm, 1)
+
+    # ---- 结构化「风格描述」----
+    title = os.path.splitext(os.path.basename(original_name or path))[0].strip()
+    if not title or title.upper().startswith("MSREF_"):
+        title = "未命名参考"
+    sheet = build_sheet(title, duration, bpm, key_name, primary, top3, features,
+                        rhythm, vocal_info, structure, stereo_info, bands, pent)
 
     return {
         "ok": True,
-        "engine": "librosa %s" % getattr(librosa, "__version__", "?"),
+        "schema": SCHEMA,
+        "engine": "librosa %s%s" % (getattr(librosa, "__version__", "?"),
+                                    (" + demucs(%s)" % stem_info["device"]) if stem_info else ""),
         "file": original_name or os.path.basename(path),
         "duration": round(duration, 1),
         "analyzed_seconds": round(float(dur), 1),
@@ -463,6 +1303,8 @@ def analyze(path, original_name=""):
             "generated_style": generated_style,
             "candidates": [{"label": c["label"], "score": c["score"]} for c in top3],
         },
+        "sheet": sheet,
+        "sheet_markdown": sheet["markdown"],
     }
 
 

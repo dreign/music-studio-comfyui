@@ -575,6 +575,33 @@ body{
 .ra-style-label{font-size:10px;font-weight:600;color:var(--ink-3);letter-spacing:.4px;text-transform:uppercase;margin-bottom:2px}
 .ra-actions{display:flex;gap:7px;margin-top:9px;flex-wrap:wrap}
 
+/* ---- 结构化「风格描述」卡片 ---- */
+.ra-sheet{
+  margin:2px 0 11px;padding:11px 12px 10px;border:1px solid var(--line);border-radius:10px;
+  background:linear-gradient(180deg,rgba(251,252,254,.96),rgba(244,247,251,.96));
+}
+.ra-sheet-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.ra-sheet-title{font-size:12.5px;font-weight:650;color:var(--ink);flex:none}
+.ra-sheet-song{font-size:11.5px;color:var(--ink-2);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ra-sheet-meta{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:9px}
+.ra-sheet-meta span{
+  display:inline-flex;align-items:baseline;gap:5px;padding:3px 9px;border-radius:999px;
+  background:#fff;border:1px solid var(--line);font-size:10.5px;color:var(--ink-2);
+}
+.ra-sheet-meta i{font-style:normal;color:var(--ink-3);font-size:9.5px}
+.ra-sheet-meta b{font-weight:650;color:var(--ink)}
+.ra-sheet-rows{display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+.ra-sheet-row{display:grid;grid-template-columns:104px 1fr;gap:8px;font-size:12px;line-height:1.72}
+.ra-sheet-row b{font-weight:600;color:var(--ink);font-size:11.5px;padding-top:1px}
+.ra-sheet-row p{margin:0;color:var(--ink-2)}
+.ra-sheet-points{
+  list-style:none;margin:0 0 2px;padding:8px 0 0;border-top:1px dashed var(--line);
+  display:flex;flex-direction:column;gap:5px;
+}
+.ra-sheet-points li{display:grid;grid-template-columns:44px 1fr;gap:8px;font-size:11.5px;line-height:1.68;color:var(--ink-2)}
+.ra-sheet-points b{color:var(--sig);font-weight:600}
+.ra-sheet-note{font-size:10px;color:var(--ink-3);line-height:1.6;padding-top:7px;margin-top:7px;border-top:1px dashed var(--line)}
+
 /* ============ 响应式 ============ */
 @media(max-width:980px){
   .workspace{grid-template-columns:1fr;height:auto;min-height:0}

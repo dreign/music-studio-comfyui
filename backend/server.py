@@ -364,6 +364,7 @@ def upload_audio_to_comfy(local_path, filename):
 
 # ---------------- 参考音频风格分析 ----------------
 ANALYZER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audio_analyzer.py")
+ANALYZER_SCHEMA = 2   # 分析结果结构版本；升级分析器时递增以自动失效旧缓存
 
 
 _ANALYZER_PY_CACHE = {"path": None}
@@ -413,7 +414,7 @@ def analyze_reference_audio(local_name, force=False):
     meta = load_json(p + ".json", {}) or {}
     if not force:
         cached = load_json(cache_path, None)
-        if cached and cached.get("ok"):
+        if cached and cached.get("ok") and cached.get("schema") == ANALYZER_SCHEMA:
             return cached
 
     py = find_analyzer_python()
@@ -427,7 +428,7 @@ def analyze_reference_audio(local_name, force=False):
     try:
         proc = subprocess.run(
             [py, ANALYZER_SCRIPT, p, meta.get("original") or local_name],
-            capture_output=True, timeout=180, env=env, **kwargs)
+            capture_output=True, timeout=240, env=env, **kwargs)
     except subprocess.TimeoutExpired:
         raise RuntimeError("音频分析超时")
     out = proc.stdout.decode("utf-8", "ignore").strip()
