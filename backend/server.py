@@ -630,6 +630,7 @@ def list_reference_audio():
                 "original": meta.get("original", fn),
                 "size": os.path.getsize(p),
                 "uploaded_at": meta.get("uploaded_at", ""),
+                "has_analysis": os.path.exists(p + ".analysis.json"),
             })
     items.sort(key=lambda x: x.get("uploaded_at", ""), reverse=True)
     return items

@@ -447,12 +447,12 @@ function setReference(ref){
 }
 
 /* ===== 参考音频风格分析 ===== */
-async function analyzeReference(force=false){
-  if(!state.reference){ toast("请先选择参考音频","error"); return; }
+async function analyzeReference(force=false, silent=false){
+  if(!state.reference){ if(!silent) toast("请先选择参考音频","error"); return; }
   const box = $("#refAnalysis");
   const btn = $("#refAnalyzeBtn");
   box.style.display = "block";
-  box.innerHTML = `<div class="ra-loading">正在分轨分析人声/鼓组/贝斯，并测量节奏型、调性与声场（首次约 30–60 秒，之后读缓存）…</div>`;
+  if(!silent) box.innerHTML = `<div class="ra-loading">正在分轨分析人声/鼓组/贝斯，并测量节奏型、调性与声场（首次约 30–60 秒，之后读缓存）…</div>`;
   btn.disabled = true;
   try{
     const r = await fetch(API+"/api/reference/analyze",{
@@ -462,10 +462,15 @@ async function analyzeReference(force=false){
     if(!r.ok) throw new Error(r.error || "分析失败");
     state.refAnalysis = r;
     renderRefAnalysis(r);
-    toast("风格分析完成","success");
+    if(!silent) toast("风格分析完成","success");
   }catch(e){
-    box.innerHTML = `<div class="ra-error">分析失败：${escapeHtml(e.message)}</div>`;
-    toast("分析失败："+e.message,"error");
+    if(silent){
+      // 静默还原缓存失败时不要挡住编辑区，收起分析卡片即可
+      box.style.display = "none"; box.innerHTML = ""; state.refAnalysis = null;
+    }else{
+      box.innerHTML = `<div class="ra-error">分析失败：${escapeHtml(e.message)}</div>`;
+      toast("分析失败："+e.message,"error");
+    }
   }finally{
     btn.disabled = false;
   }
@@ -1084,6 +1089,83 @@ async function deleteDraft(id){
   loadDrafts(); toast("草稿已删除");
 }
 
+/* ===== 把历史记录填充回编辑区 ===== */
+let refRestoreSeq = 0;
+async function restoreReferenceFromRecord(d, mode, seq){
+  const wantAudio = (d.reference_audio || "").trim();
+  const wantName = (d.reference_name || "").trim();
+  if(!wantAudio && !wantName){ setReference(null); return "none"; }
+  try{
+    const r = await fetch(API+"/api/reference").then(x=>x.json());
+    if(seq !== refRestoreSeq) return "stale";
+    const items = r.items || [];
+    let it = null;
+    if(wantAudio) it = items.find(x=>x.comfy_name===wantAudio || x.local===wantAudio) || null;
+    if(!it && wantName) it = items.find(x=>x.original===wantName) || null;
+    if(it){
+      setReference(it);
+      // 之前分析过（有缓存）就顺手把风格分析卡片还原出来
+      if(it.has_analysis && seq === refRestoreSeq) analyzeReference(false, true);
+      return "ok";
+    }
+  }catch(e){ /* 忽略，按缺失处理 */ }
+  if(seq !== refRestoreSeq) return "stale";
+  setReference(null);
+  if(mode === "imitate") toast("已填充回编辑区，但原参考音频已不在本机，仿写前请重新上传参考音频","error");
+  return "missing";
+}
+function fillEditorFromRecord(d){
+  const p = d.params || {};
+  const mode = d.mode === "imitate" ? "imitate" : "create";
+  switchMode(mode);
+  // 模型
+  let modelOk = true;
+  if(d.model){
+    const card = $(`.model-card[data-model="${d.model}"]`);
+    if(card && !card.classList.contains("disabled")) selectModel(d.model);
+    else modelOk = false;
+  }
+  // 风格、歌词、标题
+  const styleTxt = d.style || "";
+  $("#styleInput").value = styleTxt;
+  $("#lyricsInput").value = d.lyrics || "";
+  renderLyrics();
+  const autoTitle = (styleTxt.slice(0, 24) || "未命名作品");
+  const recTitle = (d.title || "").trim();
+  $("#titleInput").value = (!recTitle || recTitle === autoTitle || recTitle === autoTitle.trim()) ? "" : recTitle;
+  // 参数
+  if(p.duration != null && p.duration !== "") $("#duration").value = p.duration;
+  if(p.seed != null && p.seed !== "") $("#seed").value = p.seed;
+  if(p.bpm != null && p.bpm !== "") $("#bpm").value = p.bpm;
+  setSelectIfExists("#keyscale", p.keyscale);
+  setSelectIfExists("#timesignature", p.timesignature);
+  setSelectIfExists("#language", p.language);
+  applyVocal(d.vocal);
+  // 仿写解读报告
+  if(d.analysis && d.analysis.summary){
+    try{
+      state.analysis = d.analysis;
+      renderAnalysis(d.analysis);
+      $("#rewriteBtn").style.display = "inline-block";
+    }catch(e){
+      state.analysis = null;
+      $("#analysisReport").style.display = "none";
+      $("#rewriteBtn").style.display = "none";
+      if(mode === "imitate") $("#analysisEmpty").style.display = "flex";
+    }
+  }else{
+    state.analysis = null;
+    $("#analysisReport").style.display = "none";
+    $("#analysisReport").innerHTML = "";
+    $("#rewriteBtn").style.display = "none";
+    if(mode === "imitate") $("#analysisEmpty").style.display = "flex";
+  }
+  // 参考音频（异步匹配本机已有文件）
+  const seq = ++refRestoreSeq;
+  restoreReferenceFromRecord(d, mode, seq);
+  return {modelOk: modelOk};
+}
+
 /* ===== 历史 ===== */
 async function loadHistory(){
   try{
@@ -1094,7 +1176,7 @@ async function loadHistory(){
     if(!items.length){ box.innerHTML='<div class="list-empty">暂无历史记录，生成作品后会自动保存在这里</div>'; return; }
     box.innerHTML = items.map(it=>{
       const st = it.status||"running";
-      return `<div class="list-card" onclick="openDetail('${it.id}')">
+      return `<div class="list-card" onclick="loadHistoryRecord('${it.id}')" title="点击：填充回编辑区并查看详情">
         <div class="lc-top"><span class="lc-title">${escapeHtml(it.title||"未命名作品")}</span>
           <span class="lc-badge badge-${it.model}">${modelName(it.model)}</span></div>
         <div class="lc-meta"><span>${it.mode==="imitate"?"◇ 仿写":"✦ 创作"}</span>
@@ -1105,36 +1187,66 @@ async function loadHistory(){
   }catch(e){}
 }
 let detailRecord=null;
+function renderDetail(d, filled){
+  detailRecord = d;
+  $("#detailTitle").textContent = d.title||"作品详情";
+  const outs = (d.outputs||[]).map(f=>{
+    const url = `/api/audio?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}`;
+    return `<a class="detail-play" href="${url}" download="${f.filename}">↓ 下载 ${escapeHtml(f.filename)}</a>
+            <audio controls src="${url}" style="width:100%;margin-bottom:10px"></audio>`;
+  }).join("") || '<div style="color:var(--txt3);font-size:12px">暂无音频产物</div>';
+  const params = Object.entries(d.params||{}).filter(([k,v])=>v!=null&&v!=="")
+    .map(([k,v])=>`<div class="rc-row"><span>${k}</span><b>${v}</b></div>`).join("");
+  let analysisHtml="";
+  if(d.analysis){ analysisHtml = `<div class="detail-section"><h4>仿写解读</h4>
+    <div class="rc-row"><span>主导情绪</span><b>${d.analysis.summary.dominant_emotion}</b></div>
+    <div class="rc-row"><span>段落 / 句数</span><b>${d.analysis.summary.total_sections} / ${d.analysis.summary.total_lines}</b></div>
+    <div class="style-output">${escapeHtml(d.analysis.generated_style)}</div></div>`; }
+  const fillBar = filled ? `<div class="detail-filled">
+      <span class="df-ok">✓ 已填充回编辑区</span>
+      <span class="df-sub">${filled.modelOk ? escapeHtml(modelName(d.model)) : escapeHtml(modelName(d.model))+"（本机未就绪，保留当前模型）"} · ${d.mode==="imitate"?"仿写":"创作"} · 风格 / 歌词 / 参数</span>
+      <button class="btn-outline accent" id="detailBackEdit">回到编辑区</button>
+    </div>` : "";
+  $("#detailBody").innerHTML = fillBar + `
+    <div class="detail-section"><h4>音频</h4>${outs}</div>
+    <div class="detail-section"><h4>基本信息</h4>
+      <div class="rc-row"><span>模型</span><b>${modelName(d.model)}</b></div>
+      <div class="rc-row"><span>模式</span><b>${d.mode==="imitate"?"仿写":"创作"}</b></div>
+      <div class="rc-row"><span>时间</span><b>${d.created_at||""}</b></div>
+      ${params}</div>
+    ${analysisHtml}
+    <div class="detail-section"><h4>风格提示词</h4><div class="detail-lyrics">${escapeHtml(d.style||"")}</div></div>
+    <div class="detail-section"><h4>歌词</h4><div class="detail-lyrics">${escapeHtml(d.lyrics||"")}</div></div>`;
+  $("#detailModal").style.display="grid";
+  const back = $("#detailBackEdit");
+  if(back) back.addEventListener("click", ()=>{
+    $("#detailModal").style.display="none";
+    window.scrollTo({top:0,behavior:"smooth"});
+    const el = $("#styleInput");
+    if(el){ try{ el.scrollIntoView({block:"center",behavior:"smooth"}); }catch(e){} }
+    toast("已回到编辑区，可直接修改后重新生成","success");
+  });
+}
 function openDetail(id){
   fetch(API+`/api/history/get?id=${id}`).then(x=>x.json()).then(r=>{
     if(!r.ok) return toast("读取失败","error");
-    detailRecord = r.record;
-    const d = r.record;
-    $("#detailTitle").textContent = d.title||"作品详情";
-    const outs = (d.outputs||[]).map(f=>{
-      const url = `/api/audio?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}`;
-      return `<a class="detail-play" href="${url}" download="${f.filename}">↓ 下载 ${escapeHtml(f.filename)}</a>
-              <audio controls src="${url}" style="width:100%;margin-bottom:10px"></audio>`;
-    }).join("") || '<div style="color:var(--txt3);font-size:12px">暂无音频产物</div>';
-    const params = Object.entries(d.params||{}).filter(([k,v])=>v!=null&&v!=="")
-      .map(([k,v])=>`<div class="rc-row"><span>${k}</span><b>${v}</b></div>`).join("");
-    let analysisHtml="";
-    if(d.analysis){ analysisHtml = `<div class="detail-section"><h4>仿写解读</h4>
-      <div class="rc-row"><span>主导情绪</span><b>${d.analysis.summary.dominant_emotion}</b></div>
-      <div class="rc-row"><span>段落 / 句数</span><b>${d.analysis.summary.total_sections} / ${d.analysis.summary.total_lines}</b></div>
-      <div class="style-output">${escapeHtml(d.analysis.generated_style)}</div></div>`; }
-    $("#detailBody").innerHTML = `
-      <div class="detail-section"><h4>音频</h4>${outs}</div>
-      <div class="detail-section"><h4>基本信息</h4>
-        <div class="rc-row"><span>模型</span><b>${modelName(d.model)}</b></div>
-        <div class="rc-row"><span>模式</span><b>${d.mode==="imitate"?"仿写":"创作"}</b></div>
-        <div class="rc-row"><span>时间</span><b>${d.created_at||""}</b></div>
-        ${params}</div>
-      ${analysisHtml}
-      <div class="detail-section"><h4>风格提示词</h4><div class="detail-lyrics">${escapeHtml(d.style||"")}</div></div>
-      <div class="detail-section"><h4>歌词</h4><div class="detail-lyrics">${escapeHtml(d.lyrics||"")}</div></div>`;
-    $("#detailModal").style.display="grid";
+    renderDetail(r.record);
   });
+}
+async function loadHistoryRecord(id){
+  try{
+    const r = await fetch(API+`/api/history/get?id=${encodeURIComponent(id)}`).then(x=>x.json());
+    if(!r.ok) return toast("读取失败","error");
+    const d = r.record;
+    const info = fillEditorFromRecord(d);
+    renderDetail(d, info);
+    if(info.modelOk){
+      toast(`已填充回编辑区：${modelName(d.model)} · ${d.mode==="imitate"?"仿写":"创作"} · 风格 + 歌词 + 参数`, "success");
+    }else{
+      toast(`已填充回编辑区（原模型「${modelName(d.model)}」本机未就绪，已保留当前模型）`, "error");
+    }
+    window.scrollTo({top:0,behavior:"smooth"});
+  }catch(e){ toast("读取失败："+e.message,"error"); }
 }
 
 /* ===== 底部 tab / 草稿列表 ===== */

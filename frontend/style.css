@@ -471,6 +471,14 @@ body{
 .modal-close:hover{color:var(--ink);background:rgba(0,0,0,.06)}
 .modal-body{padding:18px 20px;overflow-y:auto}
 .detail-section{margin-bottom:18px}
+.detail-filled{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  background:rgba(40,179,74,.08);border:1px solid rgba(40,179,74,.28);border-radius:10px;
+  padding:8px 11px;margin-bottom:14px;font-size:11.5px;color:#1b7a37;
+}
+.detail-filled .df-ok{font-weight:650;white-space:nowrap}
+.detail-filled .df-sub{color:var(--ink-2);flex:1;min-width:140px;line-height:1.5}
+.detail-filled .btn-outline{padding:5px 11px;font-size:11.5px;flex:none;white-space:nowrap}
 .detail-section h4{font-size:11px;color:var(--ink-3);letter-spacing:.4px;margin-bottom:8px;font-weight:650}
 .detail-lyrics{white-space:pre-wrap;background:var(--well);border:1px solid var(--line-2);border-radius:9px;padding:12px;font-size:12.5px;line-height:1.75;max-height:240px;overflow:auto}
 .detail-play{display:inline-flex;align-items:center;gap:7px;padding:7px 14px;border-radius:8px;background:var(--sig-wash);border:1px solid var(--sig-line);color:var(--sig);cursor:pointer;font-size:12px;margin-bottom:6px;text-decoration:none;font-weight:500;transition:.18s var(--ease)}
