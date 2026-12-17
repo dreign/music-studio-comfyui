@@ -432,6 +432,7 @@ body{
 .badge-yue2{background:rgba(0,122,255,.10);color:var(--sig)}
 .badge-minimax_music3{background:rgba(30,158,74,.10);color:var(--seg-rap)}
 .badge-ace_step15{background:rgba(142,68,212,.10);color:var(--seg-bridge)}
+.badge-ace_music_flash{background:rgba(216,74,138,.10);color:#c2185b}
 .badge-imitate{background:rgba(199,119,0,.10);color:var(--seg-pre)}
 .badge-create{background:rgba(0,122,255,.10);color:var(--sig)}
 .lc-meta{font-size:10.5px;color:var(--ink-3);display:flex;gap:8px;flex-wrap:wrap}

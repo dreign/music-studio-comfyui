@@ -124,7 +124,7 @@ async function loadModels(){
     const r = await fetch(API+"/api/models").then(x=>x.json());
     if(!r.ok){ box.innerHTML = `<div class="model-card loading" style="color:var(--red)">${r.error||"读取失败"}</div>`; return; }
     state.models = r.models;
-    const order = ["yue2","ace_step15","minimax_music3"];
+    const order = ["yue2","ace_step15","minimax_music3","ace_music_flash"];
     box.innerHTML = order.map((key,i)=>{
       const m = r.models[key];
       const available = (m.ckpts||m.unets||[]).length>0;
@@ -171,7 +171,7 @@ function buildPresets(){
 }
 
 /* ===== 模型模板库：按模型提供风格提示词 + 歌词模板 ===== */
-const TPL_MODELS = [["yue2","YuE2"],["ace_step15","ACE-Step 1.5"],["minimax_music3","MiniMax Music 3"]];
+const TPL_MODELS = [["yue2","YuE2"],["ace_step15","ACE-Step 1.5"],["minimax_music3","MiniMax Music 3"],["ace_music_flash","ACE Music Flash"]];
 let tplState = { data:null, model:null, selectedId:null };
 
 async function openTemplates(){
@@ -410,7 +410,7 @@ function showPlayer(outputs, job){
   $("#downloadBtn").setAttribute("download", f.filename);
   $("#player").style.display="flex";
 }
-function modelName(k){ return ({yue2:"YuE2 中文歌曲",minimax_music3:"MiniMax Music 3",ace_step15:"ACE-Step 1.5"})[k]||k; }
+function modelName(k){ return ({yue2:"YuE2 中文歌曲",minimax_music3:"MiniMax Music 3",ace_step15:"ACE-Step 1.5",ace_music_flash:"ACE Music v1 Flash"})[k]||k; }
 
 /* ===== 人声选择 ===== */
 function toggleVocal(v){
@@ -625,7 +625,7 @@ function switchMode(mode){
       }
     }
   }else if(state.models){
-    const order = ["yue2","ace_step15","minimax_music3"];
+    const order = ["yue2","ace_step15","minimax_music3","ace_music_flash"];
     const n = order.filter(k=>(state.models[k].ckpts||state.models[k].unets||[]).length>0).length;
     $("#modelCount").textContent = `本机识别 ${n} 套`;
   }

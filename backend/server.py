@@ -104,6 +104,12 @@ def discover_models():
                 "clips_lm": pick(clips, ["qwen_4b_ace15", "qwen_1.7b_ace15"]),
                 "vaes": pick(vaes, ["ace_1.5_vae"]),
             },
+            "ace_music_flash": {
+                "name": "ACE Music v1 Flash",
+                "desc": "2B 开源音乐模型，caption+歌词出歌（48kHz，最长 10 分钟），先用 ABC 谱写旋律与规划再出声",
+                "ckpts": pick(ckpts, ["ace_music_v1_flash"]),
+                "recommended": "ace_music_v1_flash_int8_convrot.safetensors",
+            },
         },
         "raw": {"ckpts": ckpts, "unets": unets, "clips": clips, "vaes": vaes},
     }
@@ -240,10 +246,77 @@ def build_ace_prompt(cfg):
             "audio": ["12", 0], "filename_prefix": "MusicStudio/ace15", "quality": "320k"}},
     }
 
+def build_ace_flash_prompt(cfg):
+    """ACE Music v1 Flash：单文件 checkpoint（MODEL/CLIP/VAE 全内置）。
+
+    流程对齐官方模板 audio_ace_music_flash：
+      GenerateABC(caption+lyrics → ABC 谱 + YAML plan)
+        → GenerateMusic(caption+歌词+谱+plan → CONDITIONING + 实际秒数)
+        → EmptyAceMusicFlashLatentAudio(按实际秒数建 latent)
+        → KSampler(15 步, cfg=1.0, ab3/simple) → VAEDecodeAudio → SaveAudioAdvanced(mp3)
+    模型不直接吃 bpm/keyscale/language 参数：这些由 plan 阶段从 caption 推断，
+    需要精确控制时把 BPM / 调性 / 拍号 / 语言写进风格描述即可。
+    """
+    caption = apply_vocal(cfg["style"], cfg.get("vocal"))
+    lyrics = cfg["lyrics"]
+    seed = int(cfg.get("seed", 0))
+    duration = max(0.08, min(600.0, float(cfg.get("duration", 90))))
+    ckpt = cfg.get("flash_ckpt") or "ace_music_v1_flash_int8_convrot.safetensors"
+    use_score = bool(cfg.get("flash_use_abc", True))   # True=先生成 ABC 谱+plan（官方默认，结构更好）；False=不写谱，最快
+    steps = int(cfg.get("flash_steps", 15))
+    music_inputs = {
+        "clip": ["1", 1], "caption": caption, "lyrics": lyrics,
+        "duration": duration, "seed": seed,
+        "use_abc": False,
+        "music_temperature": 1.0, "music_top_k": 100, "music_top_p": 0.95,
+        "music_repetition_penalty": 1.2, "music_penalty_window": 50,
+        "abc_temperature": 0.7, "abc_top_k": 30, "abc_top_p": 0.9,
+        "abc_repetition_penalty": 1.005, "abc_penalty_window": 100,
+        "loop_depth": 2,
+    }
+    prompt = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
+        "9": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["7", 0]}},
+        "8": {"class_type": "EmptyAceMusicFlashLatentAudio", "inputs": {
+            "seconds": ["7", 1], "batch_size": 1}},
+        "10": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "seed": seed, "steps": steps, "cfg": 1.0,
+            "sampler_name": "ab3", "scheduler": "simple",
+            "positive": ["7", 0], "negative": ["9", 0],
+            "latent_image": ["8", 0], "denoise": 1.0}},
+        "11": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["10", 0], "vae": ["1", 2]}},
+        "12": {"class_type": "SaveAudioAdvanced", "inputs": {
+            "audio": ["11", 0], "filename_prefix": "MusicStudio/ace_flash",
+            "format": "mp3", "format.quality": "V0"}},
+    }
+    if use_score:
+        # GenerateABC 写 plan + ABC 谱，两个输出分别接到 GenerateMusic 的 plan 与 abc 输入
+        prompt["6"] = {"class_type": "AceMusicFlashGenerateABC", "inputs": {
+            "clip": ["1", 1], "caption": caption, "lyrics": lyrics,
+            "duration": duration, "seed": seed, "max_abc_tokens": 8192,
+            "plan_mode": "generate",
+            "plan_mode.plan_temperature": 1.0, "plan_mode.plan_top_k": 30,
+            "plan_mode.plan_top_p": 0.9, "plan_mode.plan_repetition_penalty": 1.0,
+            "plan_mode.plan_penalty_window": 0,
+            "abc_temperature": 0.7, "abc_top_k": 30, "abc_top_p": 0.9,
+            "abc_repetition_penalty": 1.005, "abc_penalty_window": 100,
+            "loop_depth": 2}}
+        music_inputs.update({"plan_mode": "use supplied plan",
+                             "plan_mode.plan": ["6", 1], "abc": ["6", 0]})
+    else:
+        music_inputs.update({
+            "plan_mode": "generate",
+            "plan_mode.plan_temperature": 1.0, "plan_mode.plan_top_k": 30,
+            "plan_mode.plan_top_p": 0.9, "plan_mode.plan_repetition_penalty": 1.0,
+            "plan_mode.plan_penalty_window": 0, "abc": ""})
+    prompt["7"] = {"class_type": "TextEncodeAceMusicFlash", "inputs": music_inputs}
+    return prompt
+
 BUILDERS = {
     "yue2": build_yue2_prompt,
     "minimax_music3": build_minimax_prompt,
     "ace_step15": build_ace_prompt,
+    "ace_music_flash": build_ace_flash_prompt,
 }
 
 # ---------------- 数据持久化 ----------------

@@ -22,6 +22,11 @@ MODEL_TIPS = {
         "format": "自然语言 caption（完整句子描述编曲/人声/混音） + [Intro]/[Verse]/[Chorus] 分段歌词",
         "tip": "MiniMax Music 3 的 caption 越具体越稳：鼓组型、贝斯、主奏音色、人声质感、混音处理、BPM、调性都可以直接写进英文句子。套用后可按需把句子里的乐器或情绪词改成自己的版本。",
     },
+    "ace_music_flash": {
+        "name": "ACE Music v1 Flash",
+        "format": "自然语言 caption 段落（流派/编制/人声/段落编排/混音，并把 BPM、调性、拍号、演唱语言写进句子里） + [Verse]/[Chorus] 分段歌词",
+        "tip": "ACE Music Flash 会先写 YAML 规划（bpm / 调性 / 拍号 / 语言从 caption 推断）和 ABC 乐谱，再出声，所以控制点都在 caption：需要精确 BPM、调性、日语/粤语等语言时直接写进描述。歌词留空 = 纯音乐；caption + 歌词合计不超过 4096 字符；时长是上限（最长 600 秒），实际长度由模型决定。",
+    },
 }
 
 TEMPLATES = [
@@ -862,4 +867,61 @@ TEMPLATES = [
 很好""",
         "params": {"duration": 150, "bpm": 94, "keyscale": "G major", "timesignature": "4", "language": "zh", "vocal": ["female"]},
     },
+]
+
+# ==================== ACE Music v1 Flash ====================
+# 歌词沿用现有高质量模板，风格替换为 Flash 偏好的自然语言 caption（官方模板写法：
+# 流派 + BPM/拍号/调性/语言 + 人声 + 乐器编制 + 段落编排 + 混音制作），配套参数保持与 caption 一致。
+def _flash_clone(src_id, new_id, name, desc, tags, style):
+    src = next(t for t in TEMPLATES if t["id"] == src_id)
+    return {
+        "id": new_id,
+        "model": "ace_music_flash",
+        "name": name,
+        "desc": desc,
+        "tags": tags,
+        "title": src["title"],
+        "style": style,
+        "lyrics": src["lyrics"],
+        "params": dict(src["params"]),
+    }
+
+
+TEMPLATES += [
+    _flash_clone(
+        "yue2-guofeng", "flash-guofeng", "古风 · 月下长安",
+        "复用古风女声歌词：古筝竹笛 + 弦乐铺底，76 BPM D 小调，caption 已写清编制与段落编排。",
+        ["古风", "女声", "竹笛", "抒情"],
+        "A poetic Chinese ancient-style ballad (guofeng), 76 BPM, 4/4, D minor, Mandarin-language vocals. "
+        "Lead is a gentle, clear female voice with a soft airy tone and subtle vibrato, doubled lightly in the choruses. "
+        "Instrumentation: guzheng arpeggios, bamboo flute (dizi) melody, erhu countermelody, warm string pad, soft pipa plucks, deep frame drum and light woodblock percussion, rounded bass. "
+        "Intro: solo guzheng over distant wind chimes. Verses stay sparse with guzheng, flute and voice. Pre-choruses add string swell and light percussion. Choruses open up with full strings, flute countermelody and soft backing harmonies. Bridge drops to flute and erhu duet, then the final chorus returns fuller and ends on a sustained guzheng chord. "
+        "Production: intimate, warm, slightly vintage mix, wide natural reverb, gentle low end, smooth vocal presence, no harsh brightness."),
+    _flash_clone(
+        "yue2-citypop", "flash-citypop", "都市流行 · 深夜地铁",
+        "复用城市抒情男声歌词：钢琴 + 弦乐 + 微哑男声，78 BPM C 大调，适合深夜氛围。",
+        ["流行", "男声", "钢琴", "都市"],
+        "A late-night Chinese city pop ballad, 78 BPM, 4/4, C major, Mandarin-language vocals. "
+        "Lead is a warm, slightly husky male voice with a conversational, emotional delivery, joined by soft female harmony stacks in the choruses. "
+        "Instrumentation: felt piano chords, lush string ensemble, clean electric guitar licks, mellow synth pad, round fretless-style bass, restrained drum kit with rim clicks and soft kick, subtle vinyl noise texture. "
+        "Intro: lone piano motif with subway ambience. Verses are intimate with piano, bass and voice. Pre-choruses bring in string swells and light cymbal rolls. Choruses add full strings, guitar leads and layered harmonies. Bridge strips back to piano and voice with a heartbeat-like kick, then the last chorus peaks and fades on piano and strings. "
+        "Production: warm analog-style mix, soft top end, tight low end, spacious vocal reverb, gentle bus compression, tasteful tape saturation."),
+    _flash_clone(
+        "ace-edm", "flash-edm", "活力电子舞曲 · 心跳节拍",
+        "复用正能量舞曲男声歌词：128 BPM A 小调四拍底鼓 + 切分贝斯，高能量副歌。",
+        ["电子舞曲", "男声", "128 BPM", "四拍底鼓"],
+        "An energetic electronic dance pop anthem, 128 BPM, 4/4, A minor, Mandarin-language vocals. "
+        "Lead is a bright, confident male voice with a punchy rhythmic delivery, backed by a layered gang-vocal chorus. "
+        "Instrumentation: four-on-the-floor kick, crisp snare on beats 2 and 4, sixteenth-note hi-hats, syncopated synth bass, bright supersaw lead, plucked arpeggio synth, sidechained pad, risers and impact hits at section changes. "
+        "Intro: filtered arpeggio and riser into a drop with kick and bass. Verses keep the groove lean with bass, drums and pluck synth. Pre-choruses build with snare rolls and rising pads. Choruses are full-power with supersaw chords, lead hook and layered vocals. Bridge breaks down to a filtered vocal and half-time drums, then a final drop with an extra lead countermelody and a short tail. "
+        "Production: modern club mix, loud and clean, tight punchy low end, wide bright synths, controlled vocal reverb and delay, light sidechain pumping."),
+    _flash_clone(
+        "mm-cyber", "flash-cyber", "赛博朋克 · 霓虹雨夜",
+        "复用赛博朋克男声歌词：110 BPM E 小调，合成器波 + 电子鼓 + 雨夜氛围。",
+        ["赛博朋克", "男声", "合成器", "霓虹"],
+        "A dark synthwave cyberpunk track, 110 BPM, 4/4, E minor, Mandarin-language vocals. "
+        "Lead is a cool, slightly processed male voice with a low crooning tone, doubled by a robotic vocoder layer in the choruses. "
+        "Instrumentation: analog-style synth bass sequence, gated reverb drums with electronic snare, glassy FM bell arpeggios, detuned pad chords, distorted lead synth, distant rain and city noise textures. "
+        "Intro: rain ambience, neon hum and a pulsing synth arpeggio. Verses ride a steady bass sequence with sparse drums and voice. Pre-choruses add rising pads and snare builds. Choruses hit with wide detuned chords, driving drums and vocoder harmony. Bridge drops to filtered pads and a spoken-soft vocal, then the final chorus doubles the arpeggio and ends on a fading synth tail. "
+        "Production: moody nocturnal mix, wide stereo synths, saturated low end, gated snare reverb, glossy vocal delay, cinematic noise floor."),
 ]
