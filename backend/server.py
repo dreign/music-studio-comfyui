@@ -18,6 +18,7 @@ from datetime import datetime
 
 import lyrics_engine
 import templates as tpl_lib
+import sfx as sfx_engine
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
@@ -538,6 +539,16 @@ class Handler(BaseHTTPRequestHandler):
                 ctype = "audio/mpeg" if ext == ".mp3" else "audio/mp4"
                 with open(p, "rb") as f:
                     return self._send(200, f.read(), ctype)
+            if path == "/api/sfx/models":
+                return self._send(200, sfx_engine.get_models())
+            if path == "/api/sfx/batches":
+                return self._send(200, {"ok": True, "items": sfx_engine.list_batches()})
+            if path == "/api/sfx/batch":
+                bid = qs.get("id", [""])[0]
+                b = sfx_engine.get_batch(bid)
+                if not b:
+                    return self._send(404, {"ok": False, "error": "配音批次不存在"})
+                return self._send(200, {"ok": True, "batch": b})
             if path == "/api/draft/get":
                 did = qs.get("id", [""])[0]
                 r = load_json(os.path.join(DRAFTS_DIR, did + ".json"))
@@ -712,6 +723,31 @@ class Handler(BaseHTTPRequestHandler):
                                        "model": model, "start_ts": time.time(), "elapsed": 0}
                 threading.Thread(target=poll_job, args=(prompt_id, rec), daemon=True).start()
                 return self._send(200, {"ok": True, "prompt_id": prompt_id, "history_id": rid})
+
+            if path == "/api/sfx/generate":
+                try:
+                    batch = sfx_engine.create_batch(body)
+                except ValueError as e:
+                    return self._send(400, {"ok": False, "error": str(e)})
+                return self._send(200, {"ok": True, "batch": batch})
+
+            if path == "/api/sfx/redo":
+                try:
+                    batch = sfx_engine.redo_prompt(body.get("batch_id"), int(body.get("prompt_index", 0)), body.get("seed"))
+                except ValueError as e:
+                    return self._send(400, {"ok": False, "error": str(e)})
+                return self._send(200, {"ok": True, "batch": batch})
+
+            if path == "/api/sfx/choose":
+                try:
+                    batch = sfx_engine.choose(body.get("batch_id"), int(body.get("prompt_index", 0)), body.get("task_id"))
+                except ValueError as e:
+                    return self._send(400, {"ok": False, "error": str(e)})
+                return self._send(200, {"ok": True, "batch": batch})
+
+            if path == "/api/sfx/delete":
+                sfx_engine.delete_batch(body.get("batch_id", ""))
+                return self._send(200, {"ok": True})
 
             if path == "/api/cancel":
                 pid = body.get("prompt_id", "")

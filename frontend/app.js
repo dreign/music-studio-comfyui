@@ -14,6 +14,10 @@ let state = {
   vocal: [],            // 人声选择：male / female，默认都不选
   reference: null,      // 当前选中的参考音频 {local, comfy_name, original, ...}
   refAnalysis: null,    // 当前参考音频的风格分析结果
+  sfxModels: [],        // 配音模式可用模型
+  sfxPicked: null,      // 配音模式已勾选的模型 key 列表
+  sfxBatch: null,       // 当前展示的配音批次
+  sfxPollTimer: null,   // 配音结果轮询
 };
 
 /* 段落标记配置（与后端歌词引擎保持一致） */
@@ -602,10 +606,29 @@ async function uploadReference(file){
 /* ===== 仿写解读 ===== */
 function switchMode(mode){
   state.mode = mode;
+  const isSfx = mode==="sfx";
+  document.body.classList.toggle("sfx-mode", isSfx);
   $$(".mode-btn").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));
   $("#imitatePanel").style.display = mode==="imitate"?"block":"none";
   $("#applyAnalyzedStyle").style.display = mode==="imitate"?"inline":"none";
   if(mode==="imitate" && !state.analysis) $("#analysisEmpty").style.display="flex";
+  $("#panelTitle").textContent = isSfx ? "配音设置" : "创作设置";
+  if(isSfx){
+    loadSfxModels();
+    loadSfxBatches();
+    if(state.sfxBatch){
+      $("#sfxEmpty").style.display = "none";
+      if($("#sfxBatchArea").dataset.batchId === state.sfxBatch.id){
+        syncSfxBatch(state.sfxBatch);
+      }else{
+        renderSfxBatch(state.sfxBatch, true);
+      }
+    }
+  }else if(state.models){
+    const order = ["yue2","ace_step15","minimax_music3"];
+    const n = order.filter(k=>(state.models[k].ckpts||state.models[k].unets||[]).length>0).length;
+    $("#modelCount").textContent = `本机识别 ${n} 套`;
+  }
 }
 async function analyze(){
   const lyrics = $("#lyricsInput").value;
@@ -689,6 +712,330 @@ async function rewriteFramework(){
     $("#lyricsInput").focus();
     toast("已追加仿写框架","success");
   }catch(e){ toast("生成框架失败："+e.message,"error"); }
+}
+
+/* ===== 配音模式（音效 / 拟音，多模型对比） ===== */
+const SFX_FALLBACK_NAME = {stable_audio:"Stable Audio", ace_step15:"ACE-Step", minimax_music3:"MiniMax"};
+const SFX_ACTIVE = ["submitting","queued","running"];
+function sfxModelName(key){
+  const m = (state.sfxModels||[]).find(x=>x.key===key);
+  return m ? m.short : (SFX_FALLBACK_NAME[key]||key);
+}
+function sfxSplitPrompts(text){
+  return (text||"").split(/[\r\n;；]+/).map(s=>s.trim()).filter(Boolean);
+}
+function sfxIsActive(batch){
+  return !!batch && (batch.tasks||[]).some(t=>SFX_ACTIVE.includes(t.status));
+}
+
+async function loadSfxModels(){
+  const box = $("#sfxModelList");
+  if(!state.sfxModels.length) box.innerHTML = `<div class="model-card loading">正在读取可用配音模型…</div>`;
+  try{
+    const r = await fetch(API+"/api/sfx/models").then(x=>x.json());
+    if(!r.ok){ box.innerHTML = `<div class="model-card loading" style="color:var(--red)">${escapeHtml(r.error||"读取失败")}</div>`; return; }
+    state.sfxModels = r.models||[];
+    const available = state.sfxModels.filter(m=>m.available).map(m=>m.key);
+    if(Array.isArray(state.sfxPicked)){
+      state.sfxPicked = state.sfxPicked.filter(k=>available.includes(k));
+    }
+    if(!Array.isArray(state.sfxPicked) || !state.sfxPicked.length){
+      state.sfxPicked = available.slice();
+    }
+    renderSfxModels();
+  }catch(e){
+    box.innerHTML = `<div class="model-card loading" style="color:var(--red)">无法连接后端服务</div>`;
+  }
+}
+function renderSfxModels(){
+  const box = $("#sfxModelList");
+  if(!state.sfxModels.length){ box.innerHTML = `<div class="model-card loading">暂无配音模型信息</div>`; return; }
+  box.innerHTML = state.sfxModels.map(m=>{
+    const on = (state.sfxPicked||[]).includes(m.key);
+    const dis = !m.available;
+    return `<div class="model-card sfx-model-card ${on?"active":""} ${dis?"disabled":""}" data-key="${m.key}" title="${escapeHtml(dis?(m.reason||"未就绪"):m.desc+"（"+m.fit+"）")}">
+      <span class="mc-tag ${m.recommend&&!dis?"rec":""}">${escapeHtml(dis?"未就绪":(m.recommend?"推荐":(m.fit||"可用")))}</span>
+      <div class="mc-head"><span class="mc-radio"></span><span class="mc-name">${escapeHtml(m.name)}</span></div>
+      <div class="mc-desc">${escapeHtml(dis?(m.reason||"本机缺少模型文件"):m.desc)}</div>
+    </div>`;
+  }).join("");
+  $$("#sfxModelList .sfx-model-card").forEach(c=>{
+    if(c.classList.contains("disabled")) return;
+    c.addEventListener("click",()=>{
+      const k = c.dataset.key;
+      state.sfxPicked = state.sfxPicked || [];
+      const i = state.sfxPicked.indexOf(k);
+      if(i>=0) state.sfxPicked.splice(i,1); else state.sfxPicked.push(k);
+      renderSfxModels();
+    });
+  });
+  if(state.mode==="sfx"){
+    const avail = state.sfxModels.filter(m=>m.available).length;
+    $("#modelCount").textContent = avail ? `已选 ${(state.sfxPicked||[]).length} / 可用 ${avail} 个` : "本机暂无可用配音模型";
+  }
+}
+
+/* 点击示例：追加到提示词框 */
+function addSfxExample(text){
+  const ta = $("#sfxPrompts");
+  const cur = ta.value.replace(/[\s；;]+$/,"");
+  const list = sfxSplitPrompts(cur);
+  if(!list.includes(text)){
+    ta.value = cur ? cur + "；" + text : text;
+  }
+  ta.focus();
+}
+
+/* ---- 结果渲染 ---- */
+function sfxCardSig(task, chosen){
+  return JSON.stringify([task.status, task.error||"", (task.outputs||[]).map(o=>o.filename), chosen?1:0]);
+}
+function sfxCardHtml(batch, task, chosen){
+  const sig = encodeURIComponent(sfxCardSig(task, chosen));
+  const st = task.status;
+  const statusMap = {submitting:"提交中",queued:"排队中",running:"生成中",completed:"已完成",error:"生成失败"};
+  const statusTxt = st==="completed" ? "✓ 已完成" : (statusMap[st]||st);
+  const statusCls = st==="completed" ? "ok" : (st==="error" ? "err" : "run");
+  let body = "";
+  const outs = task.outputs||[];
+  if(st==="completed" && outs.length){
+    const f = outs[0];
+    const url = `/api/audio?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}`;
+    body = `<audio controls preload="none" src="${url}"></audio>
+      <div class="sfx-card-meta">种子 ${task.seed} · ${escapeHtml(f.filename)}</div>
+      <div class="sfx-card-actions">
+        <button class="sfx-choose-btn ${chosen?"on":""}" data-task-id="${task.task_id}" data-prompt-index="${task.prompt_index}">${chosen?"★ 已选用":"☆ 选用这个"}</button>
+        <a class="sfx-dl" href="${url}" download="${escapeHtml(f.filename)}">↓ 下载</a>
+      </div>`;
+  }else if(st==="completed"){
+    body = `<div class="sfx-err-msg">已完成但未返回音频文件</div>`;
+  }else if(st==="error"){
+    body = `<div class="sfx-err-msg">${escapeHtml(task.error||"生成失败")}</div>`;
+  }else{
+    const label = st==="running" ? "模型正在生成…" : (st==="queued" ? "排队等待中…" : "正在提交…");
+    body = `<div class="sfx-wait"><span class="sfx-spinner"></span>${label}</div>`;
+  }
+  return `<div class="sfx-card ${chosen?"chosen":""}" data-task-id="${task.task_id}" data-prompt-index="${task.prompt_index}" data-sig="${sig}">
+    <div class="sfx-card-head">
+      <span class="sfx-model-badge m-${task.model}">${escapeHtml(sfxModelName(task.model))}</span>
+      <span class="sfx-status ${statusCls}">${statusTxt}</span>
+    </div>${body}</div>`;
+}
+function sfxGroupHtml(batch, i){
+  const p = batch.prompts[i] || {};
+  const tasks = (batch.tasks||[]).filter(t=>t.prompt_index===i);
+  const chosenId = (batch.chosen||{})[String(i)];
+  const terms = (p.terms||[]).length ? ` <span class="sfx-en-tag">词条：${escapeHtml(p.terms.join(" / "))}</span>` : "";
+  const warn = p.untranslated ? ` <span class="sfx-warn">未识别：${escapeHtml(p.untranslated)}</span>` : "";
+  return `<div class="sfx-group" id="sfxGroup${i}" data-prompt-index="${i}">
+    <div class="sfx-group-head">
+      <div class="sfx-prompt-line"><span class="sfx-num">${i+1}</span><span class="sfx-prompt-text">${escapeHtml(p.raw||"")}</span></div>
+      <button class="ra-mini sfx-redo" data-prompt-index="${i}" title="这条提示词换一批随机结果重新生成">↻ 换一批</button>
+    </div>
+    <div class="sfx-en">EN: ${escapeHtml(p.core||"")}${terms}${warn}</div>
+    <div class="sfx-cards">${tasks.map(t=>sfxCardHtml(batch,t,chosenId===t.task_id)).join("")}</div>
+  </div>`;
+}
+function renderSfxBatchBar(batch){
+  const bar = document.getElementById("sfxBatchBar");
+  if(!bar) return;
+  const total = (batch.prompts||[]).length;
+  const chosenN = Object.keys(batch.chosen||{}).length;
+  const tasks = batch.tasks||[];
+  const done = tasks.filter(t=>t.status==="completed").length;
+  const failed = tasks.filter(t=>t.status==="error").length;
+  const active = tasks.some(t=>SFX_ACTIVE.includes(t.status));
+  const timeTxt = batch.created_at ? batch.created_at.slice(5,16).replace("T"," ") : "";
+  bar.innerHTML = `<div><b>本批配音</b> · ${escapeHtml(timeTxt)} · 完成 ${done+failed}/${tasks.length}${failed?`（失败 ${failed}）`:""} · 已选用 ${chosenN}/${total}</div>
+    <div class="sfx-batch-actions">
+      <button class="ra-mini" id="sfxRegenAll" ${active?"disabled style='opacity:.45;cursor:not-allowed'":""}>↻ 整批重新生成</button>
+      <button class="ra-mini" id="sfxDeleteBatch">删除本批</button>
+    </div>`;
+  const regen = document.getElementById("sfxRegenAll");
+  if(regen) regen.addEventListener("click",()=>{ if(!regen.disabled) regenSfxBatch(batch); });
+  const del = document.getElementById("sfxDeleteBatch");
+  if(del) del.addEventListener("click",()=>deleteSfxBatch(batch.id));
+}
+function renderSfxBatch(batch, force){
+  const area = $("#sfxBatchArea");
+  if(!batch){
+    area.innerHTML = ""; area.dataset.batchId = "";
+    $("#sfxEmpty").style.display = "flex";
+    return;
+  }
+  $("#sfxEmpty").style.display = "none";
+  if(!force && area.dataset.batchId === batch.id){ syncSfxBatch(batch); return; }
+  area.dataset.batchId = batch.id;
+  area.innerHTML = `<div class="sfx-batch-bar" id="sfxBatchBar"></div>
+    <div class="sfx-groups" id="sfxGroups">${(batch.prompts||[]).map((p,i)=>sfxGroupHtml(batch,i)).join("")}</div>`;
+  renderSfxBatchBar(batch);
+}
+function syncSfxBatch(batch){
+  if(!batch) return;
+  const area = $("#sfxBatchArea");
+  if(area.dataset.batchId !== batch.id){ renderSfxBatch(batch, true); return; }
+  renderSfxBatchBar(batch);
+  const chosenMap = batch.chosen||{};
+  (batch.prompts||[]).forEach((p,i)=>{
+    const g = document.getElementById("sfxGroup"+i);
+    if(!g) return;
+    const cardsHost = g.querySelector(".sfx-cards");
+    if(!cardsHost) return;
+    const tasks = (batch.tasks||[]).filter(t=>t.prompt_index===i);
+    const curIds = Array.from(cardsHost.children).map(c=>c.dataset.taskId).join(",");
+    const newIds = tasks.map(t=>t.task_id).join(",");
+    if(curIds !== newIds){
+      cardsHost.innerHTML = tasks.map(t=>sfxCardHtml(batch,t,chosenMap[String(i)]===t.task_id)).join("");
+      return;
+    }
+    const chosenId = chosenMap[String(i)];
+    tasks.forEach(t=>{
+      const card = cardsHost.querySelector(`.sfx-card[data-task-id="${t.task_id}"]`);
+      if(!card) return;
+      const chosen = chosenId === t.task_id;
+      const sig = encodeURIComponent(sfxCardSig(t, chosen));
+      if(card.dataset.sig === sig) return;
+      const tmp = document.createElement("div");
+      tmp.innerHTML = sfxCardHtml(batch, t, chosen);
+      if(tmp.firstElementChild) card.replaceWith(tmp.firstElementChild);
+    });
+  });
+}
+
+/* ---- 生成 / 轮询 / 选用 ---- */
+async function generateSfx(){
+  const raws = sfxSplitPrompts($("#sfxPrompts").value);
+  if(!raws.length){ toast("请先输入音效提示词","error"); $("#sfxPrompts").focus(); return; }
+  if(raws.length > 10){ toast("单次最多 10 条提示词，请分批生成","error"); return; }
+  const models = (state.sfxPicked||[]).filter(k=>(state.sfxModels||[]).some(m=>m.key===k&&m.available));
+  if(!models.length){ toast("请至少勾选一个可用的配音模型","error"); return; }
+  const duration = Math.min(30, Math.max(1, parseFloat($("#sfxDuration").value)||4));
+  const seed = parseInt($("#sfxSeed").value)||0;
+  const btn = $("#sfxGenerateBtn");
+  if(btn.disabled) return;
+  btn.disabled = true; btn.innerHTML = "<span>◌</span> 提交中…";
+  try{
+    const r = await fetch(API+"/api/sfx/generate",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({prompts:raws, models, duration, seed})
+    }).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"提交失败");
+    state.sfxBatch = r.batch;
+    renderSfxBatch(r.batch, true);
+    startSfxPolling();
+    loadSfxBatches();
+    toast(`已提交 ${r.batch.tasks.length} 个配音任务`,"success");
+  }catch(e){
+    toast("提交失败："+e.message,"error");
+  }finally{
+    btn.disabled = false; btn.innerHTML = "<span>◉</span> 生成配音";
+  }
+}
+function startSfxPolling(){
+  clearInterval(state.sfxPollTimer);
+  if(!state.sfxBatch) return;
+  state.sfxPollTimer = setInterval(async ()=>{
+    if(!state.sfxBatch) return clearInterval(state.sfxPollTimer);
+    try{
+      const r = await fetch(API+`/api/sfx/batch?id=${encodeURIComponent(state.sfxBatch.id)}`).then(x=>x.json());
+      if(!r.ok) return;
+      const b = r.batch;
+      if(b.id !== state.sfxBatch.id) return;
+      state.sfxBatch = b;
+      syncSfxBatch(b);
+      if(!sfxIsActive(b)){
+        clearInterval(state.sfxPollTimer);
+        loadSfxBatches();
+        const ok = (b.tasks||[]).filter(t=>t.status==="completed").length;
+        toast(`配音生成结束：${ok}/${(b.tasks||[]).length} 个成功`,"success");
+      }
+    }catch(e){}
+  }, 2500);
+}
+async function regenSfxBatch(batch){
+  try{
+    const r = await fetch(API+"/api/sfx/generate",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({prompts:batch.prompts.map(p=>p.raw), models:batch.models, duration:batch.duration, seed:0})
+    }).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"提交失败");
+    state.sfxBatch = r.batch;
+    renderSfxBatch(r.batch, true);
+    startSfxPolling(); loadSfxBatches();
+    toast(`已重新提交 ${r.batch.tasks.length} 个配音任务`,"success");
+  }catch(e){ toast("提交失败："+e.message,"error"); }
+}
+async function chooseSfx(promptIndex, taskId){
+  if(!state.sfxBatch) return;
+  const cur = (state.sfxBatch.chosen||{})[String(promptIndex)];
+  const next = cur===taskId ? "" : taskId;   // 再次点击取消选用
+  try{
+    const r = await fetch(API+"/api/sfx/choose",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({batch_id:state.sfxBatch.id, prompt_index:promptIndex, task_id:next})
+    }).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"操作失败");
+    state.sfxBatch = r.batch;
+    syncSfxBatch(r.batch);
+    loadSfxBatches();
+    toast(next ? "已选用这个配音结果" : "已取消选用","success");
+  }catch(e){ toast(e.message,"error"); }
+}
+async function redoSfxPrompt(promptIndex){
+  if(!state.sfxBatch) return;
+  try{
+    const r = await fetch(API+"/api/sfx/redo",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({batch_id:state.sfxBatch.id, prompt_index:promptIndex})
+    }).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"提交失败");
+    state.sfxBatch = r.batch;
+    syncSfxBatch(r.batch);
+    startSfxPolling(); loadSfxBatches();
+    toast("这条提示词已重新提交","success");
+  }catch(e){ toast("重新生成失败："+e.message,"error"); }
+}
+async function deleteSfxBatch(id){
+  if(!confirm("确定删除这批配音记录吗？未完成的任务会一并取消。")) return;
+  try{
+    await fetch(API+"/api/sfx/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({batch_id:id})});
+    if(state.sfxBatch && state.sfxBatch.id===id){
+      state.sfxBatch = null; clearInterval(state.sfxPollTimer);
+      renderSfxBatch(null, true);
+    }
+    loadSfxBatches(); toast("已删除该配音记录");
+  }catch(e){ toast("删除失败","error"); }
+}
+
+/* ---- 配音记录列表 ---- */
+async function loadSfxBatches(){
+  try{
+    const r = await fetch(API+"/api/sfx/batches").then(x=>x.json());
+    const items = r.items||[];
+    const box = $("#sfxHistory");
+    if(!items.length){ box.innerHTML = '<span class="sfx-history-empty">暂无配音记录</span>'; return; }
+    box.innerHTML = items.map(it=>{
+      const act = state.sfxBatch && state.sfxBatch.id===it.id ? "active" : "";
+      const first = (it.prompts||[]).slice(0,2).join(" / ") || "配音";
+      const name = first.length>22 ? first.slice(0,22)+"…" : first;
+      const timeTxt = it.created_at ? it.created_at.slice(5,16).replace("T"," ") : "";
+      return `<button class="sfx-hist-chip ${act}" data-id="${it.id}" title="${escapeHtml((it.prompts||[]).join("；"))}">
+        <span>${escapeHtml(timeTxt)} · ${escapeHtml(name)}</span>
+        <span class="shc-count">${it.prompt_count}条×${(it.models||[]).length}模型${it.chosen?" · 选"+it.chosen:""}${it.running?" · 生成中":""}</span>
+      </button>`;
+    }).join("");
+    $$(".sfx-hist-chip").forEach(c=>c.addEventListener("click",()=>loadSfxBatch(c.dataset.id)));
+  }catch(e){}
+}
+async function loadSfxBatch(id){
+  try{
+    const r = await fetch(API+`/api/sfx/batch?id=${encodeURIComponent(id)}`).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"读取失败");
+    state.sfxBatch = r.batch;
+    renderSfxBatch(r.batch, true);
+    if(sfxIsActive(r.batch)) startSfxPolling(); else clearInterval(state.sfxPollTimer);
+    loadSfxBatches();
+  }catch(e){ toast("读取配音记录失败："+e.message,"error"); }
 }
 
 /* ===== 草稿 ===== */
@@ -862,6 +1209,17 @@ function bind(){
   $("#tplClose").addEventListener("click",closeTemplates);
   $("#templateModal").addEventListener("click",e=>{ if(e.target.id==="templateModal") closeTemplates(); });
   document.addEventListener("keydown",e=>{ if(e.key==="Escape" && $("#templateModal").style.display!=="none") closeTemplates(); });
+  // 配音模式
+  $("#sfxGenerateBtn").addEventListener("click", generateSfx);
+  $("#sfxRandomSeed").addEventListener("click", ()=>{ $("#sfxSeed").value = Math.floor(Math.random()*1e9); });
+  $("#sfxClearBtn").addEventListener("click", ()=>{ $("#sfxPrompts").value=""; $("#sfxPrompts").focus(); });
+  $$("#sfxExamples .preset-chip").forEach(c=>c.addEventListener("click", ()=>addSfxExample(c.dataset.ex)));
+  $("#sfxResults").addEventListener("click", e=>{
+    const chooseBtn = e.target.closest(".sfx-choose-btn");
+    if(chooseBtn){ chooseSfx(parseInt(chooseBtn.dataset.promptIndex), chooseBtn.dataset.taskId); return; }
+    const redoBtn = e.target.closest(".sfx-redo");
+    if(redoBtn){ redoSfxPrompt(parseInt(redoBtn.dataset.promptIndex)); }
+  });
   $("#modalClose").addEventListener("click",()=>$("#detailModal").style.display="none");
   $("#detailModal").addEventListener("click",e=>{ if(e.target.id==="detailModal") $("#detailModal").style.display="none"; });
   $("#playBtn").addEventListener("click",()=>{
@@ -878,5 +1236,12 @@ function bind(){
   if(hashTpl){
     if(hashTpl[1]) tplState.model = hashTpl[1];
     setTimeout(openTemplates, 500);
+  }
+  const hashSfx = location.hash.match(/^#sfx(?:\/(sfx_[0-9a-z_]+))?$/);
+  if(hashSfx){
+    setTimeout(()=>{
+      switchMode("sfx");
+      if(hashSfx[1]) setTimeout(()=>loadSfxBatch(hashSfx[1]), 400);
+    }, 300);
   }
 })();

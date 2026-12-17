@@ -25,6 +25,7 @@
   <div class="mode-switch" id="modeSwitch">
     <button class="mode-btn active" data-mode="create">✦ 创作模式</button>
     <button class="mode-btn" data-mode="imitate">◇ 仿写模式</button>
+    <button class="mode-btn" data-mode="sfx">◉ 配音模式</button>
   </div>
   <div class="top-status">
     <div class="status-chip" id="comfyStatus"><span class="dot"></span><span class="label">检测 ComfyUI…</span></div>
@@ -38,18 +39,18 @@
   <!-- 左侧控制面板 -->
   <aside class="panel control-panel">
     <div class="panel-head">
-      <h2>创作设置</h2>
+      <h2 id="panelTitle">创作设置</h2>
       <span class="panel-hint" id="modelCount">读取模型中…</span>
     </div>
 
-    <section class="block">
+    <section class="block music-only">
       <div class="block-title">生成模型 <span class="info" title="读取自本机 ComfyUI，自动识别可用模型">?</span></div>
       <div class="model-list" id="modelList">
         <div class="model-card loading">正在读取本机模型…</div>
       </div>
     </section>
 
-    <section class="block">
+    <section class="block music-only">
       <div class="block-title">生成参数</div>
       <div class="param-grid">
         <label class="param"><span>时长(秒)</span>
@@ -77,19 +78,86 @@
       </div>
     </section>
 
-    <section class="block">
+    <section class="block music-only">
       <div class="block-title">作品标题</div>
       <input type="text" id="titleInput" class="title-input" placeholder="给作品起个名字（可留空）">
     </section>
 
-    <div class="action-area">
+    <div class="action-area music-only">
       <button class="btn-primary" id="generateBtn"><span>♪</span> 开始生成音乐</button>
       <button class="btn-ghost" id="saveDraftBtn">保存为草稿</button>
+    </div>
+
+    <!-- 配音模式设置 -->
+    <div class="sfx-only" id="sfxControls">
+      <section class="block">
+        <div class="block-title">配音模型 <span class="info" title="勾选的模型会分别生成同一个音效，供你试听对比">?</span></div>
+        <div class="model-list" id="sfxModelList">
+          <div class="model-card loading">正在读取可用模型…</div>
+        </div>
+      </section>
+      <section class="block">
+        <div class="block-title">配音参数</div>
+        <div class="param-grid">
+          <label class="param"><span>单条时长(秒)</span>
+            <input type="number" id="sfxDuration" value="4" min="1" max="30" step="1"></label>
+          <label class="param"><span>随机种子</span>
+            <div class="seed-row"><input type="number" id="sfxSeed" value="0" min="0"><button class="dice-btn" id="sfxRandomSeed" title="随机">🎲</button></div></label>
+        </div>
+        <div class="sfx-param-tip">种子为 0 时每次随机；同一批里各模型共用同一种子，方便公平对比。</div>
+      </section>
+      <div class="action-area">
+        <button class="btn-primary" id="sfxGenerateBtn"><span>◉</span> 生成配音</button>
+        <div class="sfx-action-tip">每条提示词 × 每个勾选模型各生成一个结果</div>
+      </div>
     </div>
   </aside>
 
   <!-- 中间主工作区 -->
   <section class="panel main-panel">
+
+    <!-- 配音模式主区 -->
+    <div class="sfx-panel" id="sfxPanel">
+      <div class="sfx-hero">
+        <div>
+          <h2>配音 · 音效工作台</h2>
+          <p class="sfx-sub">输入音效 / 拟音提示词（每行一条，或用「；」分隔），勾选的模型会分别生成结果，试听后挑一个最合适的。</p>
+        </div>
+        <span class="sfx-badge">多模型对比</span>
+      </div>
+
+      <div class="sfx-input-box">
+        <div class="sfx-input-head">
+          <h3>音效提示词</h3>
+          <button class="ra-mini" id="sfxClearBtn">清空</button>
+        </div>
+        <textarea id="sfxPrompts" class="style-input sfx-textarea" rows="3"
+          placeholder="示例：颂钵一击；经幡“嗒”；打火机点火的声音&#10;每行一条，或用中文分号「；」分隔多条"></textarea>
+        <div class="sfx-examples" id="sfxExamples">
+          <span class="sfx-ex-label">示例</span>
+          <span class="preset-chip" data-ex="颂钵一击">颂钵一击</span>
+          <span class="preset-chip" data-ex="经幡“嗒”">经幡“嗒”</span>
+          <span class="preset-chip" data-ex="打火机点火的声音">打火机点火的声音</span>
+          <span class="preset-chip" data-ex="雨夜远处的雷声和雨滴">雨夜雷声雨滴</span>
+          <span class="preset-chip" data-ex="玻璃杯摔碎">玻璃杯摔碎</span>
+          <span class="preset-chip" data-ex="轻轻敲木鱼三下">敲木鱼三下</span>
+        </div>
+        <div class="sfx-tip">中文提示词会自动转写为英文描述供模型使用（Stable Audio / ACE-Step / MiniMax 对英文更敏感）；也可以直接输入英文。</div>
+      </div>
+
+      <div class="sfx-results" id="sfxResults">
+        <div class="sfx-empty" id="sfxEmpty">
+          <div class="empty-icon">◉</div>
+          <div>输入提示词后点击「生成配音」，各模型的结果会并排展示在这里</div>
+        </div>
+        <div id="sfxBatchArea"></div>
+      </div>
+
+      <div class="sfx-history-wrap">
+        <div class="sfx-history-head"><span>最近配音</span><span class="sfx-history-sub">点击可重新查看已生成的结果与选用</span></div>
+        <div class="sfx-history" id="sfxHistory"><span class="sfx-history-empty">暂无配音记录</span></div>
+      </div>
+    </div>
 
     <!-- 风格 / 提示词（移到歌词上方） -->
     <div class="style-section" id="styleBlock">
