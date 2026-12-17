@@ -37,6 +37,7 @@ const ED = {
   exports: [],
   dragSid: null,
   dragInfo: null,
+  scrub: null,        // 拖动播放头（红色标尺）时的指针状态
   previewSid: null,
   dirty: false,
   saveTimer: 0,
@@ -579,6 +580,57 @@ function setPlayhead(t, keepPlay){
   }
 }
 
+/* ---------- 播放头拖动（红色播放头线 / 标尺） ---------- */
+const PLAY_HIT = 6;   // 播放头线左右各 6px 内按下即视为抓住播放头
+
+function scrubTimeAt(clientX, altKey){
+  const wrap = ed$("#edCanvasWrap");
+  const r = wrap.getBoundingClientRect();
+  const x = clientX - r.left + wrap.scrollLeft;
+  return snapTime(x / ED.zoom, altKey);
+}
+function beginScrub(e, el){
+  if(!ED.proj) return;
+  if(ED.playing) edPause();   // 拖动播放头时先暂停，避免边播边跳
+  ED.scrub = {pointerId: e.pointerId};
+  if(el) el.style.cursor = "ew-resize";
+  try{ el.setPointerCapture(e.pointerId); }catch(err){}
+}
+function scrubMove(e){
+  const s = ED.scrub;
+  if(!s || e.pointerId !== s.pointerId) return;
+  e.preventDefault();
+  // 拖到视口左右边缘时自动滚动时间线
+  const wrap = ed$("#edCanvasWrap");
+  const r = wrap.getBoundingClientRect();
+  const EDGE = 30;
+  let dx = 0;
+  if(e.clientX < r.left + EDGE) dx = -(r.left + EDGE - e.clientX) * 0.45;
+  else if(e.clientX > r.right - EDGE) dx = (e.clientX - (r.right - EDGE)) * 0.45;
+  if(dx){
+    const before = wrap.scrollLeft;
+    wrap.scrollLeft = Math.max(0, before + dx);
+    if(wrap.scrollLeft !== before) ed$("#edRulerWrap").scrollLeft = wrap.scrollLeft;
+  }
+  setPlayhead(scrubTimeAt(e.clientX, e.altKey), false);
+}
+function endScrub(e){
+  const s = ED.scrub;
+  if(!s || (e && e.pointerId !== undefined && e.pointerId !== s.pointerId)) return;
+  ED.scrub = null;
+  const cv = ed$("#edCanvas");
+  if(cv) cv.style.cursor = "default";
+  const rw = ed$("#edRulerWrap");
+  if(rw) rw.style.cursor = "";
+}
+function onRulerPointerDown(e){
+  if(e.button !== 0 || !ED.proj) return;
+  e.preventDefault();
+  const el = ed$("#edRulerWrap");
+  beginScrub(e, el);
+  setPlayhead(scrubTimeAt(e.clientX, e.altKey), false);
+}
+
 /* ---------- 渲染：尺寸 & 网格 ---------- */
 function wrapRect(){
   const el = ed$("#edCanvasWrap");
@@ -933,7 +985,7 @@ function renderInspector(){
   const box = ed$("#edInspector");
   const f = findClip(ED.selClip);
   if(!f){
-    box.innerHTML = '<div class="ed-insp-empty">选中一个片段后，可在这里调节片段增益、淡入淡出与起点/时长；拖动片段可移动或换轨，拖动左右边缘可裁剪，按 S 在播放头处切分</div>';
+    box.innerHTML = '<div class="ed-insp-empty">选中一个片段后，可在这里调节片段增益、淡入淡出与起点/时长；拖动片段可移动或换轨，拖动左右边缘可裁剪，按 S 在播放头处切分；点击或拖动顶部标尺、抓住红色播放头线拖动都能移动播放头</div>';
     return;
   }
   const c = f.clip;
@@ -1003,6 +1055,12 @@ function hitTest(x, y){
 function onCanvasPointerDown(e){
   if(e.button !== 0) return;
   const pt = canvasPoint(e);
+  // 抓住红色播放头线：按住即可拖动播放头（优先于片段与裁剪边缘）
+  if(Math.abs(pt.x - ED.playhead * ED.zoom) <= PLAY_HIT){
+    beginScrub(e, ed$("#edCanvas"));
+    e.preventDefault();
+    return;
+  }
   const hit = hitTest(pt.x, pt.y);
   if(hit.type === "clip"){
     const wasSelected = ED.selClip === hit.clip.id;
@@ -1028,9 +1086,11 @@ function onCanvasPointerDown(e){
 }
 function onCanvasPointerMove(e){
   const cv = ed$("#edCanvas");
+  if(ED.scrub){ scrubMove(e); return; }
   const drag = ED.dragInfo;
   if(!drag){
     const pt = canvasPoint(e);
+    if(Math.abs(pt.x - ED.playhead * ED.zoom) <= PLAY_HIT){ cv.style.cursor = "ew-resize"; return; }
     const hit = hitTest(pt.x, pt.y);
     cv.style.cursor = hit.type === "clip" ? (hit.zone === "move" ? "grab" : "ew-resize") : "default";
     return;
@@ -1100,6 +1160,7 @@ function updateInspectorValues(f){
   if(fo && document.activeElement !== fo) fo.value = Math.min(c.fadeOut || 0, c.dur).toFixed(2);
 }
 function onCanvasPointerUp(e){
+  if(ED.scrub){ endScrub(e); return; }
   const drag = ED.dragInfo;
   ED.dragInfo = null;
   ed$("#edCanvas").style.cursor = "grab";
@@ -1473,6 +1534,15 @@ function updateTimeUi(){
   const cur = ed$("#edCurTime"), tot = ed$("#edTotalTime");
   if(cur) cur.textContent = fmtTime(ED.playhead);
   if(tot) tot.textContent = fmtTime(totalDur());
+  const head = ed$("#edRulerHead");
+  if(head){
+    if(ED.proj){
+      head.style.display = "block";
+      head.style.transform = "translateX(" + (ED.playhead * ED.zoom) + "px)";
+    }else{
+      head.style.display = "none";
+    }
+  }
 }
 function updatePlayUi(){
   const b = ed$("#edPlay");
@@ -1616,6 +1686,12 @@ function bind(){
   cv.addEventListener("pointermove", onCanvasPointerMove);
   cv.addEventListener("pointerup", onCanvasPointerUp);
   cv.addEventListener("pointercancel", onCanvasPointerUp);
+  // 标尺：点击定位，按住拖动连续移动播放头
+  const rulerWrap = ed$("#edRulerWrap");
+  rulerWrap.addEventListener("pointerdown", onRulerPointerDown);
+  rulerWrap.addEventListener("pointermove", scrubMove);
+  rulerWrap.addEventListener("pointerup", endScrub);
+  rulerWrap.addEventListener("pointercancel", endScrub);
   // 滚动同步
   const wrap = ed$("#edCanvasWrap");
   wrap.addEventListener("scroll", () => {
