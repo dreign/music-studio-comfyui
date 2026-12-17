@@ -3,7 +3,7 @@
 音频工具箱后端（本地处理）
   1. m4a / mp4 / aac / wav / flac / ogg → MP3（ffmpeg libmp3lame，可选 128/192/256/320k）
   2. 独立 LRC 工具：上传 mp3/m4a 等音频 + 粘贴 txt 歌词（自动过滤 [Verse] 段落标记与（说明）提示行），
-     复用 align.py 的四套时间轴对齐（light / vocal / asr / asr_stem），生成并下载 .lrc
+     复用 align.py 的时间轴对齐（默认 mms：Demucs 人声分离 + MMS_FA 强制对齐；可选 vocal / light / asr），生成并下载 .lrc
 """
 
 import os
@@ -219,7 +219,7 @@ def lrc_audio_file(lid):
     return ap, meta
 
 
-def lrc_build(lid, lyrics, title="", artist="", method="light"):
+def lrc_build(lid, lyrics, title="", artist="", method="mms"):
     """歌词文本 + 已上传音频 → 时间轴 + LRC 文本（同时保存 out.lrc / result.json）"""
     d, meta = _lrc_dir(lid)
     if not d:
@@ -237,7 +237,7 @@ def lrc_build(lid, lyrics, title="", artist="", method="light"):
     if not timed:
         raise ValueError("未解析到有效歌词行（可能全是 [Verse] 段落标记或（说明）提示文字）")
     dur = float(meta.get("duration") or 0.0) or _probe_duration(ap)
-    method = method if method in align_lib.ALIGN_METHODS else "light"
+    method = method if method in align_lib.ALIGN_METHODS else align_lib.DEFAULT_METHOD
     lines, source, align_info, warnings = align_lib.align_with_method(timed, dur, ap, method=method)
     if not lines:
         built_lines, bsrc = lrc_lib.build_lines(lyrics, dur)
@@ -250,8 +250,17 @@ def lrc_build(lid, lyrics, title="", artist="", method="light"):
     t = str(title or "").strip()[:60] or _safe_base(meta.get("original") or "歌词", "歌词")
     art = str(artist or "").strip()[:60]
     lrc_text = lrc_lib.to_lrc(lines, title=t, artist=art, length=dur, album="")
+    if source == "mms":
+        actual_method = "mms"
+    elif source == "asr":
+        actual_method = "asr"
+    elif source == "light":
+        actual_method = "vocal" if align_info.get("stem") else "light"
+    else:
+        actual_method = "text"
     out = {
-        "id": lid, "title": t, "artist": art, "source": source, "method": method,
+        "id": lid, "title": t, "artist": art, "source": source, "method": actual_method,
+        "requested_method": method,
         "vocal_sep": bool(align_info.get("stem")), "align": align_info,
         "duration": round(dur, 2), "line_count": len(lines), "generated_at": _now(),
         "stats": stats, "warnings": warnings, "lines": lines,

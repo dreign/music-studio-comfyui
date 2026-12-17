@@ -221,6 +221,17 @@ def extract_vocal_stem(path, out_path):
     w = (wav - ref.mean()) / (ref.std() + 1e-8)
 
     def _run(device, shifts):
+        # 固定随机种子：Demucs shifts 随机平移 / 分块重叠加窗若每次不同，会让同一首歌的
+        # 人声轨与后续 MMS_FA 对齐结果产生秒级抖动（同一音频重复对齐应完全一致）
+        try:
+            import random as _random
+            _random.seed(1234)
+            np.random.seed(1234)
+            torch.manual_seed(1234)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(1234)
+        except Exception:
+            pass
         model.to(device)
         with torch.no_grad():
             res = apply_model(model, w[None].to(device), shifts=shifts, split=True,

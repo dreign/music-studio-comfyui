@@ -242,10 +242,10 @@
               <label class="tool-field"><span>作者 / 歌手（可选）</span><input type="text" id="lrcArtist" maxlength="60" placeholder="写入 LRC [ar:]"></label>
               <label class="tool-field tool-field-wide"><span>对齐方式</span>
                 <select id="lrcMethod">
-                  <option value="light">轻量能量对齐 · 最快（约 1 秒，适合先看整体）</option>
-                  <option value="vocal">人声分离 + 能量对齐（复用 Demucs，人声轨更干净，首次约 10–30 秒）</option>
-                  <option value="asr">语音识别 ASR 词级对齐 · 推荐（首次约 1 分钟）</option>
-                  <option value="asr_stem">人声分离 + ASR 词级对齐（对人声轨做识别，较慢）</option>
+                  <option value="mms">人声分离 + MMS_FA 强制对齐 · 推荐（音素级，首次约 10–30 秒）</option>
+                  <option value="vocal">人声分离 + 能量对齐（较快，约 10 秒）</option>
+                  <option value="light">轻量能量对齐（最快，约 1 秒）</option>
+                  <option value="asr">语音识别 ASR 词级对齐（备用，约 1 分钟）</option>
                 </select>
               </label>
             </div>

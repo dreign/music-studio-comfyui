@@ -1240,7 +1240,11 @@ function detailLrcNoteHtml(d){
   const src=(d && d.lrc && d.lrc.source) || "";
   const vs=!!(d && d.lrc && d.lrc.vocal_sep);
   let s;
-  if(src==="asr"){
+  if(src==="mms"){
+    const m=(d.lrc.align&&d.lrc.align.mms)||{};
+    const cf=(typeof m.median_conf==="number"&&m.median_conf>0)?` · 置信度 ${Number(m.median_conf).toFixed(2)}`:"";
+    s=`${vs?"人声分离 + ":""}MMS_FA 强制对齐（CTC 音素级${m.matched?` · ${m.matched}/${m.total} 句直接定位`:""}${cf}）`;
+  }else if(src==="asr"){
     const a=(d.lrc.align&&d.lrc.align.asr)||{};
     s=`${vs?"人声分离 + ":""}语音识别（ASR）词级对齐${a.matched?` · ${a.matched}/${a.total} 句直接匹配，其余插值`:""}`;
   }else if(src==="light"){
@@ -1304,8 +1308,9 @@ async function refineDetailLrc(){
   if(detailAsrBusy || !detailRecord || !detailRecord.id) return;
   const btn=$("#detailAsrBtn"), msg=$("#detailAsrMsg"), sel=$("#detailRefineSel");
   if(!btn) return;
-  const method=(sel && sel.value) || "asr";
+  const method=(sel && sel.value) || "mms";
   const busyMsg={
+    mms:"正在分离人声（Demucs）并用 MMS_FA 强制对齐歌词时间轴（首次约 15–30 秒）…",
     asr:"正在用语音识别对齐歌词时间戳（首次约 1 分钟）…",
     asr_stem:"正在分离人声（Demucs）并做语音识别对齐（首次约 1–2 分钟）…",
     vocal:"正在分离人声（Demucs）后对齐歌词时间轴（首次约 10–30 秒）…",
@@ -1344,9 +1349,12 @@ async function refineDetailLrc(){
       if(msg){ msg.className="detail-side-status warn"; msg.textContent="⚠ "+r.warning; }
       toast(r.warning,"error");
     }else{
-      const aa=(r.align&&r.align.asr)||{}, ll=(r.align&&r.align.light)||{};
+      const aa=(r.align&&r.align.asr)||{}, ll=(r.align&&r.align.light)||{}, mm=(r.align&&r.align.mms)||{};
       let tip;
-      if(r.source==="asr"){
+      if(r.source==="mms"){
+        const cf=(typeof mm.median_conf==="number"&&mm.median_conf>0)?`，置信度 ${Number(mm.median_conf).toFixed(2)}`:"";
+        tip=`✓ ${r.vocal_sep?"人声分离 + ":""}MMS_FA 强制对齐（${mm.matched||0}/${mm.total||lines.length} 句直接定位${cf}）`;
+      }else if(r.source==="asr"){
         tip=`✓ ${r.vocal_sep?"人声分离 + ":""}语音识别对齐（${aa.matched||0}/${aa.total||lines.length} 句直接匹配）`;
       }else if(r.source==="light"){
         tip=`✓ ${r.vocal_sep?"人声分离后":""}能量对齐（${ll.segments||"?"} 个发声段）`;
@@ -1401,10 +1409,10 @@ function renderDetail(d, filled, lrcText){
         </div>
         <div class="detail-refine-row">
           <select class="detail-refine-sel" id="detailRefineSel" title="选择时间轴精修方式">
-            <option value="asr">语音识别 ASR（推荐，约 1 分钟）</option>
-            <option value="asr_stem">人声分离 + ASR（对人声轨识别，较慢）</option>
+            <option value="mms">Demucs 人声分离 + MMS_FA 强制对齐（推荐，约 15–30 秒）</option>
             <option value="vocal">人声分离 + 能量对齐（较快）</option>
             <option value="light">轻量能量对齐（最快）</option>
+            <option value="asr">语音识别 ASR 词级对齐（备用，约 1 分钟）</option>
           </select>
         </div>
         <div class="detail-side-status" id="detailAsrMsg"></div>`:""}

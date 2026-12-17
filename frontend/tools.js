@@ -240,6 +240,11 @@ async function uploadLrcAudio(file){
 
 function sourceLabel(r){
   const src = r.source || "", vs = !!r.vocal_sep;
+  if(src === "mms"){
+    const m = (r.align && r.align.mms) || {};
+    const cf = (typeof m.median_conf === "number" && m.median_conf > 0) ? " · 置信度 " + Number(m.median_conf).toFixed(2) : "";
+    return (vs ? "人声分离 + " : "") + "MMS_FA 强制对齐" + (m.matched ? "（" + m.matched + "/" + m.total + " 句）" : "") + cf;
+  }
   if(src === "asr"){
     const a = (r.align && r.align.asr) || {};
     return (vs ? "人声分离 + " : "") + "ASR 词级对齐" + (a.matched ? "（" + a.matched + "/" + a.total + " 句直接匹配）" : "");
@@ -296,7 +301,7 @@ function renderLrcResult(r){
     '<div class="tool-ly-line" data-i="' + i + '" data-t="' + l.t + '" title="点击跳转到 ' + fmtDur(l.t) + '">' + esc(l.text || "") + '</div>'
   ).join("") || '<div class="tool-empty">没有可显示的歌词行</div>';
   const filtered = (st.markers_filtered || 0) + (st.cues_filtered || 0);
-  const badgeCls = r.source === "asr" ? "b-asr" : (r.source === "light" ? "b-light" : "b-est");
+  const badgeCls = r.source === "mms" ? "b-mms" : (r.source === "asr" ? "b-asr" : (r.source === "light" ? "b-light" : "b-est"));
   box.innerHTML =
     '<div class="tool-res-head">' +
       '<div>' +
@@ -340,8 +345,9 @@ async function buildLrc(){
   if(!LRC.audioId){ toastMsg("请先上传音频", "error"); return; }
   const lyrics = tq("#lrcLyrics").value;
   if(!lyrics.trim()){ toastMsg("请粘贴歌词文本", "error"); return; }
-  const method = tq("#lrcMethod").value || "light";
+  const method = tq("#lrcMethod").value || "mms";
   const busyTxt = {
+    mms: "正在分离人声（Demucs）并做 MMS_FA 强制对齐（首次约 15–30 秒）…",
     light: "正在检测人声活动段并对齐歌词…",
     vocal: "正在分离人声（Demucs）并对齐歌词，首次约 10–30 秒…",
     asr: "正在语音识别对齐歌词（首次约 1 分钟）…",
@@ -395,9 +401,28 @@ function bindDrop(el, onFiles){
     if(fs.length) onFiles(fs);
   });
 }
+async function refreshLrcStatus(){
+  try{
+    const r = await fetch("/api/lrc/status").then(x => x.json());
+    LRC.status = r || null;
+    const sel = tq("#lrcMethod");
+    if(!sel || !r || !r.ok) return;
+    const setOpt = (val, ok, offTxt) => {
+      const opt = sel.querySelector('option[value="' + val + '"]');
+      if(!opt) return;
+      opt.disabled = !ok;
+      if(!ok && offTxt) opt.textContent = offTxt;
+    };
+    setOpt("mms", !!r.mms, "人声分离 + MMS_FA 强制对齐（本机未就绪：缺少模型权重或 torch 环境）");
+    setOpt("vocal", !!r.vocal_sep, "人声分离 + 能量对齐（本机未就绪）");
+    setOpt("asr", !!r.asr, "语音识别 ASR 词级对齐（本机未安装 faster-whisper）");
+    if(sel.value === "mms" && !r.mms) sel.value = r.vocal_sep ? "vocal" : "light";
+  }catch(e){}
+}
 function initTools(){
   if(!tq("#toolsPanel")) return;
   tqa(".tools-tab").forEach(b => b.addEventListener("click", () => showTab(b.dataset.tool)));
+  refreshLrcStatus();
 
   // 工具一：M4A 转 MP3
   tq("#m4aDrop").addEventListener("click", () => tq("#m4aInput").click());

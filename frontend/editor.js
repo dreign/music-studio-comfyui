@@ -1386,7 +1386,9 @@ function renderLyricsPanel(){
     const srcs = infos.map(i => i.source).filter(Boolean);
     const anyStem = infos.some(i => i.vocal_sep);
     let srcLbl;
-    if(srcs.length && srcs.every(s => s === "asr")) srcLbl = (anyStem ? "人声分离 + " : "") + "ASR 词级对齐（未匹配句插值）";
+    if(srcs.length && srcs.every(s => s === "mms")) srcLbl = (anyStem ? "人声分离 + " : "") + "MMS_FA 强制对齐（逐句定位）";
+    else if(srcs.includes("mms")) srcLbl = "MMS_FA / 其他时间轴混合";
+    else if(srcs.length && srcs.every(s => s === "asr")) srcLbl = (anyStem ? "人声分离 + " : "") + "ASR 词级对齐（未匹配句插值）";
     else if(srcs.includes("asr")) srcLbl = "ASR / 其他时间轴混合";
     else if(srcs.length && srcs.every(s => s === "light")) srcLbl = (anyStem ? "人声分离后 " : "") + "音频人声能量轻量对齐";
     else if(srcs.includes("light")) srcLbl = "音频对齐 / 估算混合";

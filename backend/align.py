@@ -2,12 +2,17 @@
 """
 歌词时间轴对齐（LRC 时间戳来源）
 
+C. mms    主力：Demucs 人声分离 + MMS_FA 强制对齐（mms_aligner.py，ComfyUI Python 环境）：
+   把已知歌词（中文→拼音，英文→字母）当硬约束，用 Meta MMS_FA（wav2vec2 + CTC）
+   做帧级强制对齐，不做语音识别、不猜词；每词前插 <star> 吸收拖腔与噪声，
+   输出每句起唱时间与置信度。权重在 data/models/mms/model.pt（CC-BY-NC 4.0）。
+
 A. light  轻量音频对齐（仅依赖 ffmpeg，纯标准库）：
    解码 180–3500Hz 立体声 PCM，用「中置能量」（L*R 均值，人声多在中置）估计
    人声活动段，把歌词行按权重铺到真实发声区间上，跳过前奏 / 长间奏 / 尾奏；
    若检测到的乐句段数恰好等于歌词行数，则逐句对齐到各段起点。
 
-B. asr    语音识别对齐（faster-whisper，可选）：
+B. asr    语音识别对齐（faster-whisper，可选，现作为备用/校验）：
    识别歌声得到词级时间戳，把歌词字符流与识别字符流做序列匹配，
    取每句起始字符对应时间；识别不到的行用相邻已对齐行按句长插值。
 
@@ -647,23 +652,172 @@ def align_asr(lines, duration=0.0, audio_path=None, model_size=None, stem=False)
     return out, info
 
 
-ALIGN_METHODS = ("light", "vocal", "asr", "asr_stem")
+# ==================== C. MMS_FA 强制对齐（主力） ====================
+MMS_DIR = os.path.join(ROOT, "data", "models", "mms")
+MMS_MODEL_FILE = os.path.join(MMS_DIR, "model.pt")
+MMS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mms_aligner.py")
 
 
-def align_with_method(lines, duration=0.0, audio_path=None, method="light", model_size=None):
-    """统一对齐入口（历史记录精修 / 独立 LRC 工具共用）
+def mms_available():
+    """是否具备 MMS_FA 强制对齐条件：本地模型权重 + mms_aligner.py + 带 torch/torchaudio 的 Python"""
+    try:
+        return (os.path.isfile(MMS_MODEL_FILE) and os.path.isfile(MMS_SCRIPT)
+                and bool(pyenv.find_analyzer_python()))
+    except Exception:
+        return False
+
+
+def align_mms(lines, duration=0.0, audio_path=None, stem=True, timeout=1200):
+    """C. Demucs 人声分离 + MMS_FA（CTC 强制对齐）。stem=True 时先分离人声（失败则直接在原混音上对齐）。
+    歌词行 → 罗马化音素序列作为硬约束，由 mms_aligner.py 在带 torchaudio 的 Python 子进程里
+    用 data/models/mms/model.pt 做强制对齐，返回每行起唱时间与置信度；结果缓存。
+    返回 (out_lines, info)，失败返回 (None, info)"""
+    lines = [dict(l) for l in (lines or []) if str(l.get("text") or "").strip()]
+    if not lines:
+        return None, {"method": "mms", "error": "没有歌词行"}
+    if not audio_path or not os.path.isfile(audio_path):
+        return None, {"method": "mms", "error": "音频文件不存在"}
+    if not os.path.isfile(MMS_MODEL_FILE):
+        return None, {"method": "mms", "error": "缺少 MMS_FA 模型权重（data/models/mms/model.pt）"}
+    if not os.path.isfile(MMS_SCRIPT):
+        return None, {"method": "mms", "error": "缺少 mms_aligner.py"}
+    py = pyenv.find_analyzer_python()
+    if not py:
+        return None, {"method": "mms", "error": "未找到带 torch / torchaudio 的 Python 环境（ComfyUI .venv）"}
+    src, stem_used, stem_err = audio_path, False, ""
+    if stem:
+        sp = separate_vocal(audio_path)
+        if sp:
+            src, stem_used = sp, True
+        else:
+            stem_err = _stem_error(audio_path) or "人声分离失败"
+    text_hash = hashlib.sha1("\n".join(str(l.get("text") or "") for l in lines).encode("utf-8")).hexdigest()[:12]
+    cname = "mms_%s_%s.json" % (_file_key(src, "mms_v1"), text_hash)
+    data = _cache_read(cname)
+    if not (data and data.get("ok") and data.get("lines") is not None):
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        spec_path = os.path.join(CACHE_DIR, "mms_spec_%s_%s.json" % (_file_key(src, "spec"), text_hash))
+        try:
+            with open(spec_path, "w", encoding="utf-8") as f:
+                json.dump({"lines": [{"text": l.get("text", ""), "kind": l.get("kind", "lyric")} for l in lines]},
+                          f, ensure_ascii=False)
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["HF_HUB_OFFLINE"] = "1"
+            env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+            env["TRANSFORMERS_OFFLINE"] = "1"
+            kwargs = {"creationflags": 0x08000000} if os.name == "nt" else {}
+            p = subprocess.run([py, MMS_SCRIPT, "--audio", src, "--spec", spec_path],
+                               capture_output=True, timeout=timeout, env=env, **kwargs)
+            data = None
+            for ln in reversed((p.stdout or b"").decode("utf-8", "ignore").splitlines()):
+                ln = ln.strip()
+                if ln.startswith("{"):
+                    try:
+                        data = json.loads(ln)
+                        break
+                    except Exception:
+                        continue
+            if data is None:
+                err = ((p.stderr or b"").decode("utf-8", "ignore").strip()[-200:]
+                       or ("退出码 %s" % p.returncode))
+                return None, {"method": "mms", "error": "MMS_FA 对齐失败：%s" % err, "stem": stem_used}
+            if not data.get("ok"):
+                return None, {"method": "mms", "error": str(data.get("error") or "MMS_FA 对齐失败")[:200],
+                              "stem": stem_used}
+            _cache_write(cname, data)
+        except subprocess.TimeoutExpired:
+            return None, {"method": "mms", "error": "MMS_FA 对齐超时（%d 秒）" % timeout, "stem": stem_used}
+        except Exception as e:
+            return None, {"method": "mms", "error": "MMS_FA 对齐异常：%s" % str(e)[:150], "stem": stem_used}
+        finally:
+            try:
+                if os.path.exists(spec_path):
+                    os.remove(spec_path)
+            except Exception:
+                pass
+    lmap = {}
+    for x in (data.get("lines") or []):
+        try:
+            lmap[int(x.get("i"))] = x
+        except Exception:
+            continue
+    weights = [lrc_lib._char_weight(l.get("text", ""), l.get("kind", "lyric")) for l in lines]
+    fixed = {}
+    for i in range(len(lines)):
+        x = lmap.get(i)
+        if x and x.get("t") is not None:
+            fixed[i] = float(x["t"])
+    stats = data.get("stats") or {}
+    dur = float(duration or stats.get("duration") or 0.0)
+    info = {
+        "method": "mms", "model": "mms-300m", "device": stats.get("device", ""),
+        "stem": stem_used, "matched": len(fixed), "total": len(lines),
+        "words": stats.get("words", 0), "letters": stats.get("letters", 0),
+        "median_conf": stats.get("median_conf", 0.0), "mean_conf": stats.get("mean_conf", 0.0),
+        "elapsed": data.get("elapsed"),
+    }
+    if stem_err:
+        info["stem_error"] = stem_err
+    if len(fixed) < max(2, int(len(lines) * 0.25)):
+        info["error"] = "MMS_FA 直接定位的歌词行过少（%d/%d）" % (len(fixed), len(lines))
+        return None, info
+    ts = _distribute_unmatched(lines, fixed, weights, dur)
+    if ts is None:
+        info["error"] = "对齐失败"
+        return None, info
+    out = []
+    prev = -1.0
+    for l, t in zip(lines, ts):
+        t = round(max(0.0, float(t if t is not None else 0.0)), 2)
+        if t <= prev:
+            t = round(prev + 0.05, 2)
+        prev = t
+        l["t"] = t
+        out.append(l)
+    info["fixed"] = len(fixed)
+    return out, info
+
+
+ALIGN_METHODS = ("mms", "light", "vocal", "asr", "asr_stem")
+DEFAULT_METHOD = "mms"
+
+
+def align_with_method(lines, duration=0.0, audio_path=None, method=None, model_size=None):
+    """统一对齐入口（历史记录精修 / 生成歌曲 / 独立 LRC 工具共用）
     method:
-      light    原混音人声能量轻量对齐（最快）
-      vocal    Demucs 人声分离后，在人声轨上做能量对齐
-      asr      faster-whisper 在原混音上词级识别对齐
-      asr_stem Demucs 人声分离后，对干净人声轨做 ASR 词级对齐（最准）
-    返回 (lines, source, align_info, warnings)；source: "asr" | "light" | ""
-    任何一步失败都会自动沿 asr_stem → asr(混音) → light 降级，并记录 warnings。"""
-    method = method if method in ALIGN_METHODS else "light"
-    want_asr = method in ("asr", "asr_stem")
-    want_stem = method in ("vocal", "asr_stem")
+      mms      主力：Demucs 人声分离 + MMS_FA 强制对齐（CTC 音素级，中文按拼音，约 10–30 秒）
+      vocal    Demucs 人声分离后，在人声轨上做能量对齐（快，约 10 秒）
+      light    原混音人声能量轻量对齐（最快，约 1 秒）
+      asr      faster-whisper 在原混音上词级识别对齐（备用，约 1 分钟）
+      asr_stem Demucs 人声分离后，对干净人声轨做 ASR 词级对齐
+    返回 (lines, source, align_info, warnings)；source: "mms" | "asr" | "light" | ""
+    任何一步失败都会自动降级（mms → 人声能量对齐 → 文本估算）并记录 warnings。"""
+    method = method if method in ALIGN_METHODS else DEFAULT_METHOD
     info = {"method": method, "stem": False}
     warnings = []
+    if method == "mms":
+        res, ai = align_mms(lines, duration, audio_path, stem=True)
+        info["mms"] = ai
+        info["stem"] = bool(ai.get("stem"))
+        if ai.get("stem_error"):
+            warnings.append("人声分离未成功（%s），已直接在原混音上做 MMS_FA 强制对齐" % ai["stem_error"])
+        if res:
+            if float(ai.get("median_conf") or 0.0) < 0.08 and ai.get("median_conf"):
+                warnings.append("部分歌词行对齐置信度偏低（可能副歌有重复、或歌词与演唱版本不完全一致），建议抽查重复段")
+            return res, "mms", info, warnings
+        warnings.append("MMS_FA 强制对齐未成功" + ("：" + str(ai.get("error")) if ai.get("error") else "")
+                        + "，已降级为人声能量对齐")
+        # 降级：Demucs 人声能量（若人声轨已就绪）→ 原混音能量
+        stem_ok = bool(ai.get("stem"))
+        res, ai2 = align_light(lines, duration, audio_path, stem=stem_ok)
+        info["light"] = ai2
+        if res:
+            return res, "light", info, warnings
+        warnings.append("音频人声能量对齐未成功" + ("：" + str(ai2.get("error")) if ai2.get("error") else ""))
+        return None, "", info, warnings
+    want_asr = method in ("asr", "asr_stem")
+    want_stem = method in ("vocal", "asr_stem")
     stem_ok = False
     if want_stem:
         if audio_path and os.path.isfile(audio_path):

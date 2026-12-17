@@ -667,6 +667,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/lrc/status":
                 return self._send(200, {"ok": True, "asr": bool(editor_engine.align_lib.asr_available()),
                                         "asr_model": os.environ.get("MS_ASR_MODEL") or "small",
+                                        "mms": bool(editor_engine.align_lib.mms_available()),
+                                        "default_method": editor_engine.align_lib.DEFAULT_METHOD,
                                         "vocal_sep": bool(editor_engine.align_lib.demucs_available())})
             if path == "/api/drafts":
                 return self._send(200, {"ok": True, "drafts": drafts_index().get("drafts", [])})
@@ -1053,7 +1055,7 @@ class Handler(BaseHTTPRequestHandler):
                 rec = load_json(os.path.join(HISTORY_DIR, hid + ".json"))
                 if not rec:
                     return self._send(404, {"ok": False, "error": "作品不存在"})
-                method = body.get("method") or "asr"
+                method = body.get("method") or editor_engine.align_lib.DEFAULT_METHOD
                 try:
                     res = editor_engine.refine_record_lrc(rec, method=method)
                 except Exception as e:
@@ -1068,7 +1070,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     res = tools_engine.lrc_build(body.get("id", ""), body.get("lyrics", ""),
                                                  title=body.get("title", ""), artist=body.get("artist", ""),
-                                                 method=body.get("method", "light"))
+                                                 method=body.get("method", editor_engine.align_lib.DEFAULT_METHOD))
                 except ValueError as e:
                     return self._send(400, {"ok": False, "error": str(e)})
                 except Exception as e:
