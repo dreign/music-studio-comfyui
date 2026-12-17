@@ -42,12 +42,14 @@ const ED = {
   dirty: false,
   saveTimer: 0,
   exporting: false,
+  lyrics: {lines: [], active: -2, open: false, autoOpen: false, manualClose: true, sig: null, dirty: false},
 };
 
 /* ---------- 音频上下文与素材缓存 ---------- */
 let ac = null;
 let masterGain = null;
 const srcCache = {};   // sid -> {status, buffer, dur, peaks:{min,max}, item, error}
+const lyCache = {};    // sid -> {status, has_lyrics, lines, title, source, reason}
 
 function ensureCtx(){
   if(!ac){
@@ -473,6 +475,11 @@ async function edPlay(){
   const total = totalDur();
   if(total <= 0.02) return;
   if(ED.playhead >= total - 0.02) ED.playhead = 0;
+  // 播放歌曲时自动展开右侧歌词面板（有歌词时）
+  ED.lyrics.autoOpen = true;
+  ED.lyrics.manualClose = false;
+  refreshLyrics();
+  maybeAutoOpenLyrics();
   ED.playing = true;
   const t0 = ac.currentTime + 0.06;
   ED.playT0 = t0; ED.playPos = ED.playhead;
@@ -1023,7 +1030,7 @@ function onInspectorInput(e){
     const maxDur = c.srcDur > 0 ? Math.max(0.05, c.srcDur - c.in) : 3600;
     c.dur = round4(clamp(parseFloat(el.value) || 0.05, MIN_CLIP, maxDur));
   }else return;
-  markDirty(); edDraw();
+  markDirty(); refreshLyrics(); edDraw();
 }
 
 /* ---------- 时间线交互 ---------- */
@@ -1207,7 +1214,8 @@ function renderLibList(){
     return '<div class="ed-lib-item" draggable="true" data-sid="' + escHtml(it.sid) + '" title="拖到右侧时间线，或点＋添加到当前轨道">' +
       '<div class="ed-lib-info">' +
         (it.chosen ? '<span class="ed-lib-star" title="配音时选用的结果">★</span>' : '') +
-        '<div class="ed-lib-title">' + escHtml(it.title || "音频") + '</div>' +
+        '<div class="ed-lib-title">' + escHtml(it.title || "音频") +
+          (it.has_lyrics ? ' <span class="ed-tag lyr" title="带歌词：加到时间线后可在右侧歌词面板同步显示">♪ 词</span>' : '') + '</div>' +
         '<div class="ed-lib-sub">' + escHtml(sub) + '</div>' +
       '</div>' +
       '<button class="ed-lib-btn prev' + (playing ? " on" : "") + '" data-act="prev" title="试听">' + (playing ? "❚❚" : "▶") + '</button>' +
@@ -1285,6 +1293,211 @@ async function onTimelineDrop(e){
   await addClipFromItem(item, trackId, t, dropRow);
 }
 
+
+/* ---------- 同步歌词面板 ---------- */
+function lyricClips(){
+  const out = [];
+  if(!ED.proj) return out;
+  const solo = anySolo();
+  ED.proj.tracks.forEach(t => {
+    if(t.mute || (solo && !t.solo)) return;
+    t.clips.forEach(c => out.push({clip: c, track: t}));
+  });
+  return out;
+}
+function fetchLyrics(sid){
+  const rec = lyCache[sid];
+  if(!rec || rec.status !== "loading" || rec.started) return;
+  rec.started = true;
+  fetch(API + "/api/editor/lyrics?sid=" + encodeURIComponent(sid))
+    .then(x => x.json())
+    .then(r => {
+      if(!r.ok) throw new Error(r.error || "读取歌词失败");
+      lyCache[sid] = {
+        status: "ready", has_lyrics: !!r.has_lyrics, lines: Array.isArray(r.lines) ? r.lines : [],
+        title: r.title || "", source: r.source || "", reason: r.reason || "",
+      };
+    })
+    .catch(e => {
+      lyCache[sid] = {status: "ready", has_lyrics: false, lines: [], title: "",
+        source: "", reason: (e && e.message) || "读取歌词失败"};
+    })
+    .then(() => {
+      ED.lyrics.dirty = true;
+      if(ED.visible){
+        refreshLyrics();
+        maybeAutoOpenLyrics();
+      }
+    });
+}
+function refreshLyrics(){
+  if(!ED.proj) return;
+  const items = lyricClips();
+  items.forEach(({clip}) => {
+    if(!lyCache[clip.sid]){
+      lyCache[clip.sid] = {status: "loading", has_lyrics: false, lines: [], title: "", source: "", reason: "", started: false};
+      fetchLyrics(clip.sid);
+    }
+  });
+  const sig = items.map(x => x.clip.sid + "|" + round4(x.clip.start) + "|" + round4(x.clip.in) + "|" + round4(x.clip.dur)).join(";");
+  if(sig !== ED.lyrics.sig || ED.lyrics.dirty){
+    ED.lyrics.sig = sig;
+    ED.lyrics.dirty = false;
+    rebuildLyricLines();
+    renderLyricsPanel();
+  }
+}
+function rebuildLyricLines(){
+  const arr = [];
+  lyricClips().forEach(({clip}) => {
+    const rec = lyCache[clip.sid];
+    if(!rec || rec.status !== "ready" || !rec.has_lyrics || !rec.lines.length) return;
+    const end = clip.in + clip.dur;
+    rec.lines.forEach(ln => {
+      const t = +ln.t;
+      if(!isFinite(t) || t < clip.in - 0.06 || t >= end - 0.02) return;
+      arr.push({
+        t: clip.start + Math.max(0, t - clip.in), text: ln.text, kind: ln.kind || "lyric",
+        section: ln.section || "", sid: clip.sid, clipId: clip.id, title: rec.title || clip.name || "",
+      });
+    });
+  });
+  arr.sort((a, b) => a.t - b.t || (a.kind === "cue" ? 1 : 0) - (b.kind === "cue" ? 1 : 0));
+  const dedup = [], seen = new Set();
+  arr.forEach(ln => {
+    const k = Math.round(ln.t * 10) + "|" + ln.text;
+    if(seen.has(k)) return;
+    seen.add(k); dedup.push(ln);
+  });
+  ED.lyrics.lines = dedup;
+  ED.lyrics.active = -2;
+}
+function renderLyricsPanel(){
+  const titleEl = ed$("#edLyTitle"), subEl = ed$("#edLySub"), body = ed$("#edLyBody");
+  if(!titleEl || !subEl || !body) return;
+  const lines = ED.lyrics.lines || [];
+  const titles = [];
+  lines.forEach(l => { if(l.title && !titles.includes(l.title)) titles.push(l.title); });
+  titleEl.textContent = titles.length ? titles.join(" · ") : "同步歌词";
+  const loading = Object.values(lyCache).some(x => x && x.status === "loading");
+  let sub = "";
+  if(lines.length){
+    const srcs = lyricClips().map(x => (lyCache[x.clip.sid] || {}).source).filter(Boolean);
+    const est = srcs.includes("estimated") || !srcs.length;
+    sub = '<span>' + lines.length + ' 句</span><span>' + (est ? "时间轴按段落 / 句长估算" : "时间轴按段落时间标记") + '</span><span>点击歌词可跳转</span>';
+  }else if(loading){
+    sub = '<span>正在读取歌词…</span>';
+  }
+  subEl.innerHTML = sub;
+  if(!lines.length){
+    let html;
+    if(!hasClips()){
+      html = '时间线还是空的。把生成过的<b>歌曲</b>加到时间线后，这里会显示带时间戳的同步歌词。';
+    }else if(loading){
+      html = '正在读取歌曲歌词…';
+    }else if(!lyricClips().length){
+      html = '当前轨道全部被静音或被独奏排除了，没有可显示歌词的片段。';
+    }else{
+      const reasons = Array.from(new Set(lyricClips().map(x => lyCache[x.clip.sid]).filter(x => x && x.reason).map(x => x.reason)));
+      html = '当前时间线没有可显示的歌词。<br>只有「作品」里生成过的<b>歌曲</b>带歌词；音效与上传音频没有歌词；纯器乐或歌词为空的歌曲也不会生成歌词。' +
+        (reasons.length ? '<br><span style="opacity:.8">（' + escHtml(reasons[0]) + '）</span>' : '');
+    }
+    body.innerHTML = '<div class="ed-ly-empty">' + html + '</div>';
+    ED.lyrics.active = -2;
+    return;
+  }
+  let html = "", lastSec = null;
+  lines.forEach((ln, i) => {
+    if(ln.section && ln.section !== lastSec){
+      lastSec = ln.section;
+      html += '<div class="ed-ly-sec">' + escHtml(ln.section) + '</div>';
+    }
+    html += '<div class="ed-ly-line' + (ln.kind === "cue" ? " cue" : "") + '" data-i="' + i + '" title="点击跳转到 ' + fmtTime(ln.t) + '">' +
+      '<span class="ed-ly-t">' + fmtTime(ln.t).slice(0, 5) + '</span>' +
+      '<span class="ed-ly-txt">' + escHtml(ln.text) + '</span></div>';
+  });
+  body.innerHTML = html;
+  ED.lyrics.active = -2;
+  updateLyricsSync();
+}
+function scrollLyricIntoView(el){
+  const body = ed$("#edLyBody");
+  if(!body || !el) return;
+  const top = el.offsetTop - body.clientHeight * 0.42 + el.offsetHeight / 2;
+  const max = Math.max(0, body.scrollHeight - body.clientHeight);
+  const target = clamp(top, 0, max);
+  if(Math.abs(body.scrollTop - target) > 2){
+    try{ body.scrollTo({top: target, behavior: "smooth"}); }
+    catch(e){ body.scrollTop = target; }
+  }
+}
+function updateLyricsSync(){
+  const ly = ED.lyrics;
+  if(!ly || !ED.proj) return;
+  const lines = ly.lines || [];
+  let idx = -1;
+  if(lines.length){
+    const t = ED.playhead + 0.03;
+    for(let i = 0; i < lines.length; i++){
+      if(lines[i].t <= t) idx = i; else break;
+    }
+  }
+  if(idx === ly.active) return;
+  ly.active = idx;
+  const body = ed$("#edLyBody");
+  if(!body) return;
+  const prev = body.querySelector(".ed-ly-line.on");
+  if(prev) prev.classList.remove("on");
+  const cur = idx >= 0 ? body.querySelector('.ed-ly-line[data-i="' + idx + '"]') : null;
+  if(cur){
+    cur.classList.add("on");
+    if(ly.open) scrollLyricIntoView(cur);
+  }
+}
+function setLyricsOpen(open, byUser){
+  const ly = ED.lyrics, panel = ed$("#edLyricsPanel");
+  if(!panel) return;
+  open = !!open;
+  if(byUser){
+    if(open) ly.manualClose = false;
+    else { ly.manualClose = true; ly.autoOpen = false; }
+  }
+  if(ly.open === open) return;
+  ly.open = open;
+  panel.classList.toggle("collapsed", !open);
+  const edBody = document.querySelector(".ed-body");
+  if(edBody) edBody.classList.toggle("ly-open", open);
+  const btn = ed$("#edLyBtn");
+  if(btn) btn.classList.toggle("active", open);
+  refreshLyrics();
+  const redraw = () => { if(ED.visible) edDraw(); };
+  redraw();
+  setTimeout(redraw, 250);
+  if(open){
+    setTimeout(() => {
+      const cur = ed$("#edLyBody .ed-ly-line.on");
+      if(cur) scrollLyricIntoView(cur);
+    }, 70);
+  }
+}
+function toggleLyricsPanel(){ setLyricsOpen(!ED.lyrics.open, true); }
+function maybeAutoOpenLyrics(){
+  const ly = ED.lyrics;
+  if(!ly.autoOpen || ly.manualClose) return;
+  if((ly.lines || []).length){
+    ly.autoOpen = false;
+    setLyricsOpen(true);
+  }
+}
+function onLyricsClick(e){
+  const row = e.target.closest(".ed-ly-line");
+  if(!row) return;
+  const i = parseInt(row.dataset.i, 10);
+  const ln = ED.lyrics.lines[i];
+  if(!ln) return;
+  setPlayhead(ln.t, true);
+}
+
 /* ---------- 上传 ---------- */
 async function uploadFiles(files){
   if(!files || !files.length) return;
@@ -1341,6 +1554,7 @@ function renderStoreList(){
         '</div>' +
         '<a class="ed-lib-btn" href="' + escHtml(dl.zip || "#") + '" title="下载合规导出包 zip">zip</a>' +
         '<a class="ed-lib-btn" href="' + escHtml(dl.audio || "#") + '" title="下载音频">♪</a>' +
+        (dl.lrc ? '<a class="ed-lib-btn" href="' + escHtml(dl.lrc) + '" title="下载 LRC 同步歌词">LRC</a>' : '') +
         '<button class="ed-lib-btn del" data-act="dele" title="删除导出记录">×</button>' +
       '</div>';
     }).join("");
@@ -1469,13 +1683,14 @@ async function doExport(){
   const norm = ed$("#exNorm").value;
   const cue = ed$("#exCue").checked;
   const aigc = ed$("#exAigc").checked;
+  const lrcOn = ed$("#exLrc").checked;
   ED.proj.title = title; ED.proj.artist = artist;
   ed$("#edTitle").value = title;
   markDirty();
   const options = {
     title: title, artist: artist, format: fmt, sample_rate: rate,
     normalize: norm !== "off", target_lufs: norm === "off" ? null : parseFloat(norm),
-    explicit_cue: cue, embed_aigc: aigc,
+    explicit_cue: cue, embed_aigc: aigc, include_lrc: lrcOn,
   };
   const box = ed$("#exResult");
   box.style.display = "block";
@@ -1509,6 +1724,8 @@ function renderExportResult(e){
     ? (e.aigc_verified ? '<span class="ed-tag ok">AIGC 元数据回读校验通过</span>' : '<span class="ed-tag warn">AIGC 未通过回读校验</span>')
     : '<span class="ed-tag warn">未写入隐式标识</span>';
   const cueBadge = e.explicit_cue ? '<span class="ed-tag ok">已含 0.8s 节奏提示音</span>' : '<span class="ed-tag warn">未加显式提示音</span>';
+  const lyInfo = m.lyrics || {};
+  const lrcBadge = lyInfo.included ? '<span class="ed-tag ok">含 LRC 歌词 ' + lyInfo.line_count + ' 句</span>' : '';
   ed$("#exResult").innerHTML =
     '<div class="ed-exp-done">' +
       '<div class="ed-exp-done-head">✅ 导出完成 ·「' + escHtml(e.title) + '」</div>' +
@@ -1516,16 +1733,17 @@ function renderExportResult(e){
         '<span>' + escHtml(e.format_label || e.format) + ' · ' + escHtml(String(e.sample_rate)) + ' Hz</span>' +
         '<span>时长 ' + (e.duration || 0).toFixed(2) + ' 秒</span>' +
         '<span>' + escHtml(loudTxt) + '</span>' +
-        '<span>文件 ' + fmtSize(e.size_bytes) + '</span>' + aigcBadge + cueBadge +
+        '<span>文件 ' + fmtSize(e.size_bytes) + '</span>' + aigcBadge + cueBadge + lrcBadge +
       '</div>' +
       '<div class="ed-exp-links">' +
         '<a class="ed-tool primary" href="' + escHtml(dl.zip) + '">⇩ 下载合规导出包（zip）</a>' +
         '<a class="ed-tool" href="' + escHtml(dl.audio) + '">音频本体</a>' +
+        (dl.lrc ? '<a class="ed-tool" href="' + escHtml(dl.lrc) + '">LRC 歌词</a>' : '') +
         '<a class="ed-tool" href="' + escHtml(dl.txt) + '">合规说明.txt</a>' +
         '<a class="ed-tool" href="' + escHtml(dl.manifest) + '">manifest.json</a>' +
       '</div>' +
       '<div class="ed-exp-hash">ProduceID：' + escHtml(e.id) + ' · SHA-256：' + escHtml((e.sha256 || "").slice(0, 24)) + '…</div>' +
-      '<div class="ed-exp-sub">导出包内还包含可再编辑工程文件（.msproj.json），下载 zip 后解压即可查看全部文件。</div>' +
+      '<div class="ed-exp-sub">导出包内还包含可再编辑工程文件（.msproj.json）' + (lyInfo.included ? '与同步歌词 ' + escHtml(lyInfo.file || '') : '') + '，下载 zip 后解压即可查看全部文件。</div>' +
     '</div>';
 }
 
@@ -1543,6 +1761,7 @@ function updateTimeUi(){
       head.style.display = "none";
     }
   }
+  updateLyricsSync();
 }
 function updatePlayUi(){
   const b = ed$("#edPlay");
@@ -1558,6 +1777,7 @@ function updateToolbar(){
 function renderAll(){
   if(!ED.proj) return;
   renderHeads();
+  refreshLyrics();
   edDraw();
   renderInspector();
   updateToolbar();
@@ -1618,6 +1838,7 @@ function onKeyDown(e){
     return;
   }
   if(e.key === "s" || e.key === "S"){ e.preventDefault(); splitAtPlayhead(); return; }
+  if(e.key === "l" || e.key === "L"){ e.preventDefault(); toggleLyricsPanel(); return; }
   if(e.key === "Delete" || e.key === "Backspace"){ e.preventDefault(); deleteSelectedClip(); return; }
   if(e.key === "Home"){ e.preventDefault(); setPlayhead(0, true); return; }
   if(e.key === "ArrowLeft" || e.key === "ArrowRight"){
@@ -1711,6 +1932,14 @@ function bind(){
   wrap.addEventListener("dragover", onTimelineDragOver);
   wrap.addEventListener("dragleave", onTimelineDragLeave);
   wrap.addEventListener("drop", onTimelineDrop);
+
+  // 歌词面板
+  const lyToggle = ed$("#edLyToggle"), lyClose = ed$("#edLyClose"), lyBtn = ed$("#edLyBtn");
+  if(lyToggle) lyToggle.addEventListener("click", () => setLyricsOpen(true, true));
+  if(lyClose) lyClose.addEventListener("click", () => setLyricsOpen(false, true));
+  if(lyBtn) lyBtn.addEventListener("click", toggleLyricsPanel);
+  const lyBody = ed$("#edLyBody");
+  if(lyBody) lyBody.addEventListener("click", onLyricsClick);
 
   // 素材库
   ed$("#edLibTabs").addEventListener("click", e => {

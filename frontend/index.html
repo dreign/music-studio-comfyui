@@ -359,6 +359,7 @@
       <span class="ed-sep"></span>
       <button class="ed-tbtn" id="edZoomOut" title="缩小时间线">−</button>
       <button class="ed-tbtn" id="edZoomIn" title="放大时间线">＋</button>
+      <button class="ed-tool" id="edLyBtn" title="展开 / 收起同步歌词面板 (L)">♪ 歌词</button>
       <button class="ed-tool" id="edSaveBtn" title="保存到我的工程 (Ctrl+S)">保存工程</button>
       <button class="ed-tool primary" id="edExportOpen">⇩ 合规导出</button>
     </div>
@@ -404,9 +405,25 @@
           <input type="range" id="edMasterVol" min="0" max="150" step="1" value="100">
           <span class="ed-master-val" id="edMasterVal">0.0 dB</span>
         </div>
-        <div class="ed-master-info">空格 播放/暂停 · S 在播放头切分 · Del 删除片段 · Ctrl+D 复制 · Ctrl+Z 撤销 · 拖动片段移动/换轨，拖左右边缘裁剪 · 按住 Alt 临时关闭吸附</div>
+        <div class="ed-master-info">空格 播放/暂停 · S 在播放头切分 · Del 删除片段 · Ctrl+D 复制 · Ctrl+Z 撤销 · L 歌词 · 拖动片段移动/换轨，拖左右边缘裁剪 · 按住 Alt 临时关闭吸附</div>
       </div>
     </section>
+
+    <aside class="ed-lyrics collapsed" id="edLyricsPanel" aria-label="同步歌词">
+      <button class="ed-ly-rail" id="edLyToggle" title="展开同步歌词面板 (L)">
+        <span class="ed-ly-rail-ico">♪</span>
+        <span class="ed-ly-rail-txt">歌词</span>
+        <span class="ed-ly-rail-arrow">‹</span>
+      </button>
+      <div class="ed-ly-main">
+        <div class="ed-ly-head">
+          <div class="ed-ly-head-l"><span class="ed-ly-ico">♪</span><span class="ed-ly-title" id="edLyTitle">歌词</span></div>
+          <button class="ed-ly-close" id="edLyClose" title="收起歌词面板 (L)">›</button>
+        </div>
+        <div class="ed-ly-sub" id="edLySub"></div>
+        <div class="ed-ly-body" id="edLyBody"></div>
+      </div>
+    </aside>
   </div>
   <audio id="edPreviewAudio" style="display:none"></audio>
 </div>
@@ -441,8 +458,11 @@
         <label class="ed-flag"><input type="checkbox" id="exAigc" checked>
           <div><b>隐式标识：写入 GB 45438-2025 元数据（AIGC 字段）</b>
           <small>MP3 → ID3v2 TXXX[AIGC]；WAV → RIFF AIGC 子块；FLAC → VORBIS_COMMENT[AIGC]，导出后自动回读校验</small></div></label>
+        <label class="ed-flag"><input type="checkbox" id="exLrc" checked>
+          <div><b>附带同步歌词（LRC）</b>
+          <small>按时间线片段位置与裁剪范围合成带时间戳的 .lrc（含片头提示音偏移）；歌曲歌词时间轴按段落结构与句长估算。没有带歌词的歌曲时自动跳过</small></div></label>
       </div>
-      <div class="ed-exp-note">导出包（zip）包含：混音音频 · 合规说明.txt · manifest.json（AIGC 字段、响度、SHA-256）· 可再编辑工程文件。依据《人工智能生成合成内容标识办法》（2025-09-01 施行）与 GB 45438-2025。</div>
+      <div class="ed-exp-note">导出包（zip）包含：混音音频 · 合规说明.txt · manifest.json（AIGC 字段、响度、SHA-256）· 可再编辑工程文件 · 同步歌词 .lrc（如有）。依据《人工智能生成合成内容标识办法》（2025-09-01 施行）与 GB 45438-2025。</div>
       <div class="ed-exp-result" id="exResult" style="display:none"></div>
       <div class="ed-exp-actions">
         <button class="ed-tool" id="exCancel">关闭</button>

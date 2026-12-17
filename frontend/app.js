@@ -1187,7 +1187,7 @@ async function loadHistory(){
   }catch(e){}
 }
 let detailRecord=null;
-function renderDetail(d, filled){
+function renderDetail(d, filled, lrcText){
   detailRecord = d;
   $("#detailTitle").textContent = d.title||"作品详情";
   const outs = (d.outputs||[]).map(f=>{
@@ -1202,13 +1202,20 @@ function renderDetail(d, filled){
     <div class="rc-row"><span>主导情绪</span><b>${d.analysis.summary.dominant_emotion}</b></div>
     <div class="rc-row"><span>段落 / 句数</span><b>${d.analysis.summary.total_sections} / ${d.analysis.summary.total_lines}</b></div>
     <div class="style-output">${escapeHtml(d.analysis.generated_style)}</div></div>`; }
+  const lrcHtml = lrcText ? `<div class="detail-lrc">
+      <div class="detail-lrc-head">
+        <span>♪ 已自动生成同步歌词 LRC${d.lrc && d.lrc.source === "timestamps" ? "（按段落时间标记）" : "（时间轴按段落 / 句长估算）"}</span>
+        <a class="btn-outline accent" href="/api/history/lrc?id=${encodeURIComponent(d.id)}" download>↓ 下载 .lrc</a>
+      </div>
+      <details><summary>查看 LRC 内容</summary><pre>${escapeHtml(lrcText)}</pre></details>
+    </div>` : "";
   const fillBar = filled ? `<div class="detail-filled">
       <span class="df-ok">✓ 已填充回编辑区</span>
       <span class="df-sub">${filled.modelOk ? escapeHtml(modelName(d.model)) : escapeHtml(modelName(d.model))+"（本机未就绪，保留当前模型）"} · ${d.mode==="imitate"?"仿写":"创作"} · 风格 / 歌词 / 参数</span>
       <button class="btn-outline accent" id="detailBackEdit">回到编辑区</button>
     </div>` : "";
   $("#detailBody").innerHTML = fillBar + `
-    <div class="detail-section"><h4>音频</h4>${outs}</div>
+    <div class="detail-section"><h4>音频</h4>${outs}${lrcHtml}</div>
     <div class="detail-section"><h4>基本信息</h4>
       <div class="rc-row"><span>模型</span><b>${modelName(d.model)}</b></div>
       <div class="rc-row"><span>模式</span><b>${d.mode==="imitate"?"仿写":"创作"}</b></div>
@@ -1230,7 +1237,7 @@ function renderDetail(d, filled){
 function openDetail(id){
   fetch(API+`/api/history/get?id=${id}`).then(x=>x.json()).then(r=>{
     if(!r.ok) return toast("读取失败","error");
-    renderDetail(r.record);
+    renderDetail(r.record, null, r.lrc || "");
   });
 }
 async function loadHistoryRecord(id){
@@ -1239,7 +1246,7 @@ async function loadHistoryRecord(id){
     if(!r.ok) return toast("读取失败","error");
     const d = r.record;
     const info = fillEditorFromRecord(d);
-    renderDetail(d, info);
+    renderDetail(d, info, r.lrc || "");
     if(info.modelOk){
       toast(`已填充回编辑区：${modelName(d.model)} · ${d.mode==="imitate"?"仿写":"创作"} · 风格 + 歌词 + 参数`, "success");
     }else{

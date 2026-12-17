@@ -15,6 +15,8 @@
 import os, io, json, time, uuid, re, wave, math, struct, hashlib, shutil, zipfile, subprocess, threading, glob
 from datetime import datetime
 
+import lrc as lrc_lib
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
 HISTORY_DIR = os.path.join(DATA, "history")
@@ -219,16 +221,25 @@ def _output_file(subfolder, filename):
 
 def _rec_title(rec):
     t = (rec.get("title") or "").strip()
-    if t:
-        t = re.sub(r"\s+", " ", t)
-        return t[:48]
     style = (rec.get("style") or "").strip()
+    # 仿写自动标题是截断后的风格描述（## 风格描述 / **歌名**：《…》），尝试还原真实歌名
+    looks_auto = bool(re.match(r"^(#|\*\*|歌名[:：]|风格描述)", t)) if t else True
+    if t and not looks_auto:
+        return re.sub(r"\s+", " ", t)[:48]
     if style:
+        head = "\n".join(style.splitlines()[:4])
+        m = re.search(r"歌名[^:：\n]{0,8}[:：]\s*《\s*([^》\n]{1,40}?)\s*》", head)
+        if m:
+            return re.sub(r"\s+", " ", m.group(1)).strip()[:40]
         first = style.splitlines()[0]
         m = re.search(r"歌名[:：]\s*《?(.+?)》?\s*$", first)
         if m:
             return m.group(1)[:40]
+        if t:
+            return re.sub(r"\s+", " ", t)[:48]
         return first[:32]
+    if t:
+        return re.sub(r"\s+", " ", t)[:48]
     return "未命名作品"
 
 
@@ -357,6 +368,7 @@ def library():
                 "created_at": rec.get("created_at", ""),
                 "filename": o.get("filename", ""),
                 "mode": rec.get("mode", "create"),
+                "has_lyrics": bool((rec.get("lyrics") or "").strip()),
                 "kind": "song",
             })
     sfx_items = []
@@ -426,6 +438,171 @@ def save_upload(filename, data):
     _save_json(path + ".json", meta)
     return {"sid": "up:" + stored, "title": safe, "model": "upload", "model_name": "用户上传",
             "created_at": meta["uploaded_at"], "size": len(data), "duration": meta["duration"], "kind": "upload"}
+
+
+# ==================== 同步歌词（LRC） ====================
+def _lyrics_duration(rec):
+    """歌曲真实时长：优先探测音频文件，其次创建时的 duration 参数"""
+    try:
+        outs = rec.get("outputs") or []
+        if outs:
+            o = outs[0]
+            p = _output_file(o.get("subfolder", ""), o.get("filename", ""))
+            if p and os.path.isfile(p):
+                d = _f(_probe_info(p).get("duration"), 0.0)
+                if d > 0.5:
+                    return d
+    except Exception:
+        pass
+    return max(0.0, _f((rec.get("params") or {}).get("duration"), 0.0))
+
+
+def ensure_record_lrc(rec, force=False):
+    """确保某条历史作品有对应的 LRC 歌词文件（data/history/<id>.lrc + .lrc.json 缓存）。
+    返回含 lines 的完整元数据；无歌词 / 未完成 / 失败返回 None。"""
+    if not isinstance(rec, dict):
+        return None
+    hid = str(rec.get("id") or "")
+    if not re.match(r"^[A-Za-z0-9_\-]+$", hid):
+        return None
+    lyrics = (rec.get("lyrics") or "").strip()
+    if not lyrics or rec.get("status") != "completed" or not (rec.get("outputs") or []):
+        return None
+    base = os.path.join(HISTORY_DIR, hid)
+    lrc_path, meta_path = base + ".lrc", base + ".lrc.json"
+    meta = _load_json(meta_path)
+    if (not force) and meta and os.path.isfile(lrc_path) and meta.get("lines"):
+        return meta
+    dur = _lyrics_duration(rec)
+    title = _rec_title(rec)
+    built = lrc_lib.build_for_song(lyrics, dur, title=title)
+    if not built["lines"]:
+        return None
+    meta = {
+        "file": hid + ".lrc", "title": title, "source": built["source"],
+        "duration": built["duration"], "line_count": built["line_count"],
+        "generated_at": _now(), "lines": built["lines"],
+    }
+    try:
+        with open(lrc_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write(built["lrc"])
+        _save_json(meta_path, meta)
+    except Exception:
+        return None
+    return meta
+
+
+def attach_record_lrc(rec, force=False):
+    """生成/读取 LRC 并在历史记录上写入摘要字段 rec["lrc"]（不含逐句数据）"""
+    meta = ensure_record_lrc(rec, force=force)
+    if meta:
+        rec["lrc"] = {k: v for k, v in meta.items() if k != "lines"}
+    return meta
+
+
+def record_lrc_text(rec):
+    """返回 (meta, lrc_text)"""
+    meta = attach_record_lrc(rec)
+    if not meta:
+        return None, ""
+    text = ""
+    try:
+        with open(os.path.join(HISTORY_DIR, meta["file"]), encoding="utf-8-sig") as f:
+            text = f.read()
+    except Exception:
+        pass
+    return meta, text
+
+
+def source_lyrics_info(sid):
+    """编辑器歌词面板：按素材 sid 返回 {has_lyrics, lines, lrc, source, duration, title}"""
+    src = resolve_source(sid)
+    if not src:
+        return {"ok": False, "error": "素材不存在或已失效", "has_lyrics": False, "lines": []}
+    base = {"ok": True, "sid": sid, "title": src["title"], "has_lyrics": False,
+            "lines": [], "lrc": "", "source": "", "duration": 0, "reason": ""}
+    if src["origin"] != "history":
+        base["reason"] = "音效与上传音频没有歌词，只有生成的歌曲带歌词"
+        return base
+    parts = str(sid).split(":", 2)
+    hid = parts[1] if len(parts) >= 2 else ""
+    rec = _load_json(os.path.join(HISTORY_DIR, hid + ".json"))
+    if not rec:
+        base["reason"] = "作品记录不存在"
+        return base
+    if not (rec.get("lyrics") or "").strip():
+        base["reason"] = "这首歌没有歌词（纯器乐或未填写歌词）"
+        return base
+    meta = ensure_record_lrc(rec)
+    if not meta:
+        base["reason"] = "歌词时间轴生成失败"
+        return base
+    try:
+        with open(os.path.join(HISTORY_DIR, meta["file"]), encoding="utf-8-sig") as f:
+            text = f.read()
+    except Exception:
+        text = ""
+    base.update({"has_lyrics": True, "lines": meta.get("lines") or [], "lrc": text,
+                 "source": meta.get("source", ""), "duration": meta.get("duration", 0),
+                 "title": meta.get("title") or src["title"]})
+    return base
+
+
+def compose_project_lrc(proj, title="", artist="", length=0.0, shift=0.0):
+    """按时间线把各歌曲片段里的歌词行映射到成片时间轴，合成导出用 LRC。
+    只取实际发声轨道（静音 / 被独奏排除的轨道不参与）；片段裁剪范围外的句子不计入。"""
+    tracks_proj = proj.get("tracks") or []
+    any_solo = any(bool(t.get("solo")) and not bool(t.get("mute")) for t in tracks_proj)
+    cache = {}
+    clips = []
+    for t in tracks_proj:
+        if t.get("mute"):
+            continue
+        if any_solo and not t.get("solo"):
+            continue
+        for c in (t.get("clips") or []):
+            sid = c.get("sid")
+            if not sid:
+                continue
+            if sid not in cache:
+                info = source_lyrics_info(sid)
+                cache[sid] = info if info.get("has_lyrics") else None
+            info = cache[sid]
+            if not info:
+                continue
+            clips.append({"start": max(0.0, _f(c.get("start"))), "in": max(0.0, _f(c.get("in"))),
+                          "dur": max(0.0, _f(c.get("dur"))), "title": info.get("title") or "",
+                          "source": info.get("source", ""), "lines": info.get("lines") or []})
+    out = []
+    for it in clips:
+        end_src = it["in"] + it["dur"]
+        for ln in it["lines"]:
+            lt = _f(ln.get("t"))
+            if lt < it["in"] - 0.06 or lt >= end_src - 0.02:
+                continue
+            tt = it["start"] + max(0.0, lt - it["in"])
+            out.append({"t": round(tt, 2), "text": ln.get("text", ""), "kind": ln.get("kind", "lyric"),
+                        "section": ln.get("section", ""), "title": it["title"]})
+    if not out:
+        return None
+    out.sort(key=lambda x: (x["t"], 0 if x["kind"] == "lyric" else 1))
+    dedup, seen = [], set()
+    for ln in out:
+        key = (round(ln["t"], 1), ln["text"])
+        if key in seen:
+            continue
+        seen.add(key)
+        dedup.append(ln)
+    if not dedup:
+        return None
+    text = lrc_lib.to_lrc(dedup, title=title, artist=artist, length=length, shift=shift)
+    srcs = set(it.get("source") for it in clips)
+    timing = "timestamps" if srcs == {"timestamps"} else "estimated"
+    return {
+        "lines": dedup, "lrc": text, "count": len(dedup),
+        "time_shift_sec": round(shift, 3), "timing": timing,
+        "songs": sorted(set(x["title"] for x in clips if x["title"])),
+    }
 
 
 # ==================== 工程 ====================
@@ -738,6 +915,7 @@ def export_project(body):
     tp = -1.0
     explicit_cue = bool(opts.get("explicit_cue", True))
     embed_aigc = bool(opts.get("embed_aigc", True))
+    include_lrc = bool(opts.get("include_lrc", True))
     master = _clamp(_f(proj.get("master"), 1.0), 0.0, 4.0)
     title = re.sub(r"\s+", " ", str(opts.get("title") or proj.get("title") or "").strip())[:80] or "未命名作品"
     artist = re.sub(r"\s+", " ", str(opts.get("artist") or proj.get("artist") or "").strip())[:80]
@@ -912,6 +1090,34 @@ def export_project(body):
             },
         }
 
+        # ---------- 3.5 同步歌词（LRC） ----------
+        lrc_name = file_title + ".lrc"
+        lrc_path = os.path.join(edir, lrc_name)
+        lrc_written = False
+        if include_lrc:
+            try:
+                composed = compose_project_lrc(proj, title=title, artist=artist,
+                                               length=manifest["audio"]["duration"], shift=cue_dur)
+            except Exception as e:
+                composed = None
+                manifest["lyrics"] = {"included": False, "reason": "生成 LRC 失败：%s" % e}
+            if composed:
+                with open(lrc_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+                    f.write(composed["lrc"])
+                lrc_written = True
+                manifest["lyrics"] = {
+                    "included": True, "file": lrc_name, "format": "LRC", "line_count": composed["count"],
+                    "time_shift_sec": round(cue_dur, 3),
+                    "timing": composed.get("timing", "estimated"),
+                    "songs": composed["songs"],
+                    "note": ("时间轴按歌词段落与句长估算，并与时间线片段位置对齐；片头显式提示音 %.2fs 偏移已计入" % cue_dur)
+                            if cue_dur > 0 else "时间轴按歌词段落与句长估算，并与时间线片段位置对齐",
+                }
+            elif "lyrics" not in manifest:
+                manifest["lyrics"] = {"included": False, "reason": "时间线上没有带歌词的歌曲片段"}
+        else:
+            manifest["lyrics"] = {"included": False, "reason": "未勾选附带同步歌词（LRC）"}
+
         txt = _compliance_text(manifest, cue_dur)
         manifest_path = os.path.join(edir, "manifest.json")
         txt_path = os.path.join(edir, "合规说明.txt")
@@ -926,15 +1132,21 @@ def export_project(body):
         zip_path = os.path.join(edir, zip_name)
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
             z.write(out_path, audio_name)
+            if lrc_written:
+                z.write(lrc_path, lrc_name)
             z.write(txt_path, "合规说明.txt")
             z.write(manifest_path, "manifest.json")
             z.write(proj_path, file_title + ".msproj.json")
             z.writestr("README.txt",
                        "解压后：\n"
                        "  %s            混音成品（含 AI 生成标识）\n"
+                       "%s"
                        "  合规说明.txt      显式/隐式标识与素材许可说明\n"
                        "  manifest.json     机器可读的导出清单（含 AIGC 字段、响度、SHA-256）\n"
-                       "  %s.msproj.json  可重新导入韵律工坊「混音编辑」继续编辑的工程文件\n" % (audio_name, file_title))
+                       "  %s.msproj.json  可重新导入韵律工坊「混音编辑」继续编辑的工程文件\n" % (
+                           audio_name,
+                           ("  %s            同步歌词（LRC，含时间戳，时间轴已对齐成片）\n" % lrc_name) if lrc_written else "",
+                           file_title))
 
         meta = {
             "id": export_id, "exported_at": exported_at, "title": title, "artist": artist,
@@ -943,9 +1155,11 @@ def export_project(body):
             "normalize": bool(normalize), "target_lufs": target_lufs if normalize else None,
             "out_lufs": ebu.get("lufs"), "explicit_cue": bool(explicit_cue), "embed_aigc": bool(embed_aigc),
             "aigc_verified": verified,
-            "files": {"audio": audio_name, "zip": zip_name, "manifest": "manifest.json",
-                      "txt": "合规说明.txt", "project": "project.msproj.json"},
+            "files": dict({"audio": audio_name, "manifest": "manifest.json",
+                           "txt": "合规说明.txt", "project": "project.msproj.json"},
+                          **({"lrc": lrc_name} if lrc_written else {}), zip=zip_name),
             "zip_size": os.path.getsize(zip_path),
+            "has_lrc": lrc_written,
         }
         _save_json(os.path.join(edir, "meta.json"), meta)
         return {"ok": True, "export": _export_view(meta, manifest)}
@@ -957,7 +1171,10 @@ def _export_view(meta, manifest=None):
     eid = meta["id"]
     base = "/api/editor/export/download?id=%s&file=" % eid
     v = dict(meta)
-    v["downloads"] = {k: base + k for k in ("zip", "audio", "manifest", "txt", "project")}
+    keys = ["zip", "audio", "manifest", "txt", "project"]
+    if (meta.get("files") or {}).get("lrc"):
+        keys.append("lrc")
+    v["downloads"] = {k: base + k for k in keys}
     if manifest:
         v["manifest"] = manifest
     return v
@@ -1028,7 +1245,19 @@ def _compliance_text(m, cue_dur):
             A("    - 「%s」起 %.2fs｜素材内偏移 %.2fs｜时长 %.2fs｜增益 %+.1f dB｜淡入 %.2fs｜淡出 %.2fs"
               % (c["title"], c["start"], c["in"], c["duration"], c["gain_db"], c["fade_in"], c["fade_out"]))
     A("")
-    A("六、素材来源与许可提示")
+    A("六、同步歌词（LRC）")
+    A("-" * 52)
+    ly = m.get("lyrics") or {}
+    if ly.get("included"):
+        A("已附带同步歌词文件：%s（共 %d 句）" % (ly.get("file", ""), ly.get("line_count", 0)))
+        A("时间轴：按歌词段落结构与句长比例估算，并映射到成片时间线（片段起点 / 裁剪入点 / 显式提示音偏移均已计入），")
+        A("并非模型输出的逐字/逐句精确对齐；如需精确歌词时间可在播放器中手动微调。")
+        if ly.get("songs"):
+            A("包含歌曲：%s" % "、".join(ly["songs"]))
+    else:
+        A("未附带同步歌词：%s" % (ly.get("reason") or "时间线上没有带歌词的歌曲片段"))
+    A("")
+    A("七、素材来源与许可提示")
     A("-" * 52)
     if not m["sources"]:
         A("（无）")
@@ -1036,7 +1265,7 @@ def _compliance_text(m, cue_dur):
         A("%d. 「%s」 来源：%s｜模型：%s｜源文件：%s" % (i, s["title"], s["origin_label"], s["model_name"] or "-", s["source_file"] or "-"))
         A("   许可提示：%s" % s["license_note"])
     A("")
-    A("七、使用提示与责任")
+    A("八、使用提示与责任")
     A("-" * 52)
     A("1. 任何组织和个人不得恶意删除、篡改、伪造、隐匿本文件所含的生成合成内容标识。")
     A("2. 在网络平台发布本音频时，请主动声明为 AI 生成内容，并使用平台提供的标识功能。")

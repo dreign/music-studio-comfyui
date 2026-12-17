@@ -385,6 +385,11 @@ def poll_job(prompt_id, rec):
                     rec["status"] = "completed"
                     rec["completed_at"] = datetime.now().isoformat(timespec="seconds")
                     rec["outputs"] = saved
+                    # 生成歌曲的同时生成对应 LRC 同步歌词（失败不影响主流程）
+                    try:
+                        editor_engine.attach_record_lrc(rec, force=True)
+                    except Exception:
+                        pass
                     history_record(rec)
                     with JOBS_LOCK:
                         if prompt_id in JOBS:
@@ -687,7 +692,31 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/history/get":
                 hid = qs.get("id", [""])[0]
                 r = load_json(os.path.join(HISTORY_DIR, hid + ".json"))
-                return self._send(200, {"ok": r is not None, "record": r})
+                lrc_text = ""
+                if r and r.get("status") == "completed":
+                    try:
+                        had = bool(r.get("lrc"))
+                        _meta, lrc_text = editor_engine.record_lrc_text(r)
+                        if not had and r.get("lrc"):
+                            history_record(r)   # 老作品补写 LRC 摘要字段
+                    except Exception:
+                        lrc_text = ""
+                return self._send(200, {"ok": r is not None, "record": r, "lrc": lrc_text})
+            if path == "/api/history/lrc":
+                hid = qs.get("id", [""])[0]
+                if not re.match(r"^[A-Za-z0-9_\-]+$", hid or ""):
+                    return self._send(400, {"ok": False, "error": "非法作品编号"})
+                rec = load_json(os.path.join(HISTORY_DIR, hid + ".json"))
+                if not rec:
+                    return self._send(404, {"ok": False, "error": "作品不存在"})
+                meta, _text = editor_engine.record_lrc_text(rec)
+                if not meta:
+                    return self._send(404, {"ok": False, "error": "该作品没有可用的歌词"})
+                fpath = os.path.join(HISTORY_DIR, meta["file"])
+                if not os.path.isfile(fpath):
+                    return self._send(404, {"ok": False, "error": "歌词文件不存在"})
+                fname = editor_engine._safe_name(meta.get("title") or "歌词", "歌词")[:40] + ".lrc"
+                return self.serve_audio_range(fpath, "text/plain; charset=utf-8", download_name=fname)
             if path == "/api/drafts":
                 return self._send(200, {"ok": True, "drafts": drafts_index().get("drafts", [])})
             if path == "/api/reference":
@@ -750,6 +779,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, {"ok": False, "error": "素材不存在或已失效"})
                 ctype = editor_engine.EXT_CTYPE.get(os.path.splitext(src["path"])[1].lower(), "application/octet-stream")
                 return self.serve_audio_range(src["path"], ctype)
+            if path == "/api/editor/lyrics":
+                sid = qs.get("sid", [""])[0]
+                try:
+                    return self._send(200, editor_engine.source_lyrics_info(sid))
+                except Exception as e:
+                    return self._send(200, {"ok": False, "error": str(e), "has_lyrics": False, "lines": []})
             if path == "/api/editor/projects":
                 return self._send(200, editor_engine.list_projects())
             if path == "/api/editor/project":
@@ -766,7 +801,7 @@ class Handler(BaseHTTPRequestHandler):
                     "audio/mpeg" if fname.lower().endswith(".mp3") else (
                         "audio/flac" if fname.lower().endswith(".flac") else (
                             "audio/wav" if fname.lower().endswith(".wav") else (
-                                "text/plain; charset=utf-8" if fkey == "txt" else "application/json; charset=utf-8"))))
+                                "text/plain; charset=utf-8" if (fkey == "txt" or fname.lower().endswith(".lrc")) else "application/json; charset=utf-8"))))
                 return self.serve_audio_range(fpath, ctype, download_name=fname)
             return self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
