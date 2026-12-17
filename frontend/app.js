@@ -1,0 +1,508 @@
+/* ============ 韵律工坊 · 前端逻辑 ============ */
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => Array.from(document.querySelectorAll(s));
+const API = "";
+
+let state = {
+  mode: "create",
+  model: null,
+  models: null,
+  currentJob: null,
+  pollTimer: null,
+  analysis: null,
+  currentOutputs: null,
+};
+
+/* 段落标记配置（与后端歌词引擎保持一致） */
+const SEGMENT_MAP = {
+  "verse":"verse","v":"verse","主歌":"verse",
+  "chorus":"chorus","hook":"chorus","c":"chorus","副歌":"chorus",
+  "pre-chorus":"prechorus","prechorus":"prechorus","预副歌":"prechorus",
+  "bridge":"bridge","桥段":"bridge",
+  "intro":"intro","前奏":"intro",
+  "outro":"outro","ending":"outro","尾声":"outro","尾奏":"outro",
+  "rap":"rap","说唱":"rap","r":"rap",
+  "inst":"inst","interlude":"inst","间奏":"inst",
+};
+const SEGMENT_LABEL = {
+  verse:"主歌 Verse", chorus:"副歌 Chorus", prechorus:"预副歌", bridge:"桥段 Bridge",
+  rap:"说唱 Rap", intro:"前奏", outro:"尾奏", inst:"间奏", other:"其他",
+};
+const SEGMENT_COLOR = {
+  verse:"#6db4d8", chorus:"#e3796a", prechorus:"#e2ab54", bridge:"#ad97d2",
+  rap:"#72c095", intro:"#8d887b", outro:"#8d887b", inst:"#8d887b", other:"#e8a33d",
+};
+
+/* 判断一行是否为段落标记，返回归一化类型或 null
+   支持带时间戳/备注的复合标记：[Intro｜0:00—0:16｜男声低念] / [Verse 1｜0:16]
+   关键约束：标记内部必须以已知段落词开头，绝不把普通歌词行误判为标记 */
+function classifyHead(head){
+  let h = head.toLowerCase().trim();
+  if(SEGMENT_MAP[h]) return SEGMENT_MAP[h];
+  const h2 = h.replace(/^final\s+/,'');
+  if(SEGMENT_MAP[h2]) return SEGMENT_MAP[h2];
+  for(const alias in SEGMENT_MAP){ if(h.startsWith(alias)) return SEGMENT_MAP[alias]; }
+  return null;
+}
+const WRAPPED_RE = /^\s*[\[\(【(〈]\s*(.*?)\s*[\]\)】)〉]\s*$/;
+const HEAD_RE = /^(?:final\s+)?(verse|v|chorus|hook|c|pre-chorus|prechorus|bridge|break|drop|intro|outro|ending|rap|r|inst|interlude|主歌|副歌|桥段|前奏|尾奏|尾声|间奏|说唱|预副歌)(?=$|[-\s\d｜:：,，、])/i;
+const COLON_RE = /^\s*(verse|v|chorus|hook|c|pre-chorus|prechorus|bridge|break|intro|outro|ending|rap|inst|interlude|主歌|副歌|桥段|前奏|尾奏|尾声|间奏|说唱|预副歌)\s*[:：]/i;
+function detectMark(line){
+  let m = line.match(WRAPPED_RE);
+  if(m){
+    const head = m[1].trim();
+    const hm = head.match(HEAD_RE);
+    return hm ? (classifyHead(hm[1])||null) : null;
+  }
+  m = line.match(COLON_RE);
+  if(m) return classifyHead(m[1])||null;
+  return null;
+}
+
+/* ===== 歌词编辑器：整行染色 ===== */
+function renderLyrics(){
+  const text = $("#lyricsInput").value;
+  const host = $("#lyricsHighlight");
+  const lines = text.split("\n");
+  let html = "";
+  for(const line of lines){
+    const seg = detectMark(line);
+    if(seg){
+      html += `<span class="seg seg-${seg}">${escapeHtml(line) || "&nbsp;"}</span>`;
+    }else if(line.trim()===""){
+      html += `<span class="seg-empty">&nbsp;</span>`;
+    }else{
+      html += escapeHtml(line);
+    }
+    html += "\n";
+  }
+  host.innerHTML = html + " ";
+  updateLyricsStats(text, lines);
+}
+function escapeHtml(s){
+  return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+function updateLyricsStats(text, lines){
+  const nonEmpty = lines.filter(l=>l.trim());
+  const chars = text.replace(/\s/g,"").length;
+  const marks = lines.filter(l=>detectMark(l)).length;
+  $("#lyricsStats").textContent = `${nonEmpty.length} 行 · ${chars} 字 · ${marks} 段落标记`;
+}
+
+/* 在光标处插入段落标记 */
+function insertMark(mark){
+  const ta = $("#lyricsInput");
+  const start = ta.selectionStart, end = ta.selectionEnd;
+  const before = ta.value.slice(0,start);
+  const after = ta.value.slice(end);
+  const needLead = before && !before.endsWith("\n");
+  const insert = (needLead?"\n":"") + `[${mark}]\n`;
+  ta.value = before + insert + after;
+  const pos = before.length + insert.length;
+  ta.focus(); ta.setSelectionRange(pos,pos);
+  renderLyrics();
+}
+
+function buildLegend(){
+  $("#legend").innerHTML = Object.keys(SEGMENT_LABEL).map(k=>
+    `<span class="legend-item"><span class="legend-dot" style="background:${SEGMENT_COLOR[k]}"></span>${SEGMENT_LABEL[k]}</span>`
+  ).join("");
+}
+
+/* ===== 模型列表 ===== */
+async function loadModels(){
+  const box = $("#modelList");
+  box.innerHTML = `<div class="model-card loading">正在读取本机模型…</div>`;
+  try{
+    const r = await fetch(API+"/api/models").then(x=>x.json());
+    if(!r.ok){ box.innerHTML = `<div class="model-card loading" style="color:var(--red)">${r.error||"读取失败"}</div>`; return; }
+    state.models = r.models;
+    const order = ["yue2","ace_step15","minimax_music3"];
+    box.innerHTML = order.map((key,i)=>{
+      const m = r.models[key];
+      const available = (m.ckpts||m.unets||[]).length>0;
+      return `<div class="model-card ${available?"":"disabled"} ${i===0&&available?"active":""}" data-model="${key}" style="${available?"":"opacity:.45;cursor:not-allowed"}">
+        <span class="mc-tag">${available?"可用":"未就绪"}</span>
+        <div class="mc-head"><span class="mc-radio"></span><span class="mc-name">${m.name}</span></div>
+        <div class="mc-desc">${m.desc}</div>
+      </div>`;
+    }).join("");
+    $("#modelCount").textContent = `本机识别 ${order.filter(k=>(r.models[k].ckpts||r.models[k].unets||[]).length>0).length} 套`;
+    $$(".model-card[data-model]").forEach(card=>{
+      if(card.classList.contains("disabled")) return;
+      card.addEventListener("click",()=>selectModel(card.dataset.model));
+    });
+    const first = order.find(k=>(r.models[k].ckpts||r.models[k].unets||[]).length>0);
+    if(first) selectModel(first);
+  }catch(e){
+    box.innerHTML = `<div class="model-card loading" style="color:var(--red)">无法连接后端服务</div>`;
+  }
+}
+function selectModel(key){
+  state.model = key;
+  $$(".model-card").forEach(c=>c.classList.toggle("active",c.dataset.model===key));
+  $("#aceParams").style.display = key==="ace_step15" ? "grid" : "none";
+}
+
+/* ===== 风格预设 ===== */
+const PRESETS = ["中文古风 · 古琴竹笛","温柔流行抒情","国风戏腔","轻快电子流行","伤感民谣","史诗燃向","R&B 慵懒","校园清新"];
+function buildPresets(){
+  $("#stylePresets").innerHTML = PRESETS.map(p=>`<span class="preset-chip">${p}</span>`).join("");
+  $$(".preset-chip").forEach(c=>c.addEventListener("click",()=>{
+    const map = {
+      "中文古风 · 古琴竹笛":"Chinese ancient style, guqin, bamboo flute, poetic, elegant, gentle female vocal, traditional Chinese melody",
+      "温柔流行抒情":"warm pop ballad, gentle piano, emotional female vocal, melodic, soft",
+      "国风戏腔":"Chinese opera style, traditional Chinese instruments, dramatic vocal, ancient melody, elegant",
+      "轻快电子流行":"upbeat electro pop, bright synths, energetic, catchy, youthful",
+      "伤感民谣":"melancholic folk, acoustic guitar, sad emotional vocal, slow, intimate",
+      "史诗燃向":"epic cinematic, powerful drums, orchestral, anthemic, heroic, energetic",
+      "R&B 慵懒":"smooth R&B, chill groove, sensual vocal, mellow, late night",
+      "校园清新":"fresh campus pop, light acoustic guitar, youthful, clear female vocal, bright",
+    };
+    $("#styleInput").value = map[c.textContent] || c.textContent;
+  }));
+}
+
+/* ===== 生成 ===== */
+function collectConfig(){
+  return {
+    style: $("#styleInput").value.trim(),
+    lyrics: $("#lyricsInput").value,
+    title: $("#titleInput").value.trim(),
+    model: state.model,
+    mode: state.mode,
+    duration: parseFloat($("#duration").value)||90,
+    seed: parseInt($("#seed").value)||0,
+    bpm: parseInt($("#bpm").value)||120,
+    keyscale: $("#keyscale").value,
+    timesignature: $("#timesignature").value,
+    language: $("#language").value,
+    analysis: state.analysis,
+    client_id: "ms_web_" + Math.random().toString(36).slice(2,9),
+  };
+}
+async function generate(){
+  const cfg = collectConfig();
+  if(!cfg.style){ toast("请先填写风格/提示词","error"); $("#styleInput").focus(); return; }
+  if(!cfg.lyrics.trim()){ toast("请先填写歌词","error"); $("#lyricsInput").focus(); return; }
+  if(!cfg.model){ toast("请先选择一个模型","error"); return; }
+  const btn = $("#generateBtn");
+  btn.disabled = true; btn.innerHTML = "<span>◌</span> 生成中…";
+  $("#outputIdle").style.display="none";
+  $("#player").style.display="none";
+  $("#jobStatus").style.display="block";
+  setProgressText("正在提交任务到 ComfyUI…");
+  try{
+    const r = await fetch(API+"/api/generate",{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(cfg)
+    }).then(x=>x.json());
+    if(!r.ok){ throw new Error(r.error||"提交失败"); }
+    state.currentJob = {prompt_id:r.prompt_id, id:r.id, model:cfg.model, title:cfg.title||cfg.style.slice(0,20)};
+    setProgressText("任务已提交，模型正在生成（通常需要几分钟）…");
+    startPolling();
+    toast("任务已提交，正在生成","success");
+    loadHistory();
+  }catch(e){
+    $("#jobStatus").style.display="none";
+    $("#outputIdle").style.display="flex";
+    toast("提交失败："+e.message,"error");
+  }finally{
+    btn.disabled=false; btn.innerHTML="<span>♪</span> 开始生成音乐";
+  }
+}
+function startPolling(){
+  clearInterval(state.pollTimer);
+  let ticks=0;
+  state.pollTimer = setInterval(async ()=>{
+    if(!state.currentJob) return clearInterval(state.pollTimer);
+    ticks++;
+    try{
+      const r = await fetch(API+`/api/job?id=${state.currentJob.prompt_id}`).then(x=>x.json());
+      const job = r.job||{};
+      if(job.status==="completed"){
+        clearInterval(state.pollTimer);
+        setProgressText("生成完成！");
+        state.currentOutputs = job.outputs||[];
+        showPlayer(job.outputs||[], state.currentJob);
+        loadHistory();
+        toast("音乐已生成","success");
+      }else if(job.status==="running"||job.status==="unknown"){
+        const el = job.elapsed||ticks*3;
+        setProgressText(`模型正在生成… 已用时 ${Math.floor(el/60)}分${el%60}秒`);
+      }
+    }catch(e){}
+  },3000);
+}
+function setProgressText(t){ $("#jobStatusText").textContent=t; }
+function showPlayer(outputs, job){
+  $("#jobStatus").style.display="none";
+  if(!outputs.length){ toast("已完成但未找到音频文件","error"); return; }
+  const f = outputs[0];
+  const url = `/api/audio?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}`;
+  $("#audioEl").src = url;
+  $("#playerTitle").textContent = job.title||"生成的作品";
+  $("#playerMeta").textContent = `${modelName(job.model)} · ${new Date().toLocaleString("zh-CN")}`;
+  $("#downloadBtn").href = url;
+  $("#downloadBtn").setAttribute("download", f.filename);
+  $("#player").style.display="flex";
+}
+function modelName(k){ return ({yue2:"YuE2 中文歌曲",minimax_music3:"MiniMax Music 3",ace_step15:"ACE-Step 1.5"})[k]||k; }
+
+/* ===== 仿写解读 ===== */
+function switchMode(mode){
+  state.mode = mode;
+  $$(".mode-btn").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));
+  $("#imitatePanel").style.display = mode==="imitate"?"block":"none";
+  $("#applyAnalyzedStyle").style.display = mode==="imitate"?"inline":"none";
+  if(mode==="imitate" && !state.analysis) $("#analysisEmpty").style.display="flex";
+}
+async function analyze(){
+  const lyrics = $("#lyricsInput").value;
+  if(!lyrics.trim()){ toast("请先粘贴要解读的歌词","error"); return; }
+  try{
+    const r = await fetch(API+"/api/analyze",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({lyrics, style:$("#styleInput").value})
+    }).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"分析失败");
+    state.analysis = r.report;
+    renderAnalysis(r.report);
+    $("#rewriteBtn").style.display="inline-block";
+    toast("解读完成","success");
+  }catch(e){ toast("解读失败："+e.message,"error"); }
+}
+function renderAnalysis(rep){
+  $("#analysisEmpty").style.display="none";
+  $("#analysisReport").style.display="grid";
+  const s = rep.summary;
+  const sugg = rep.suggestions.map(t=>`<li>${escapeHtml(t)}</li>`).join("");
+  $("#analysisReport").innerHTML = `
+    <div class="report-card">
+      <div class="rc-title">结构与规模</div>
+      <div class="rc-row"><span>段落数</span><b>${s.total_sections}</b></div>
+      <div class="rc-row"><span>总句数</span><b>${s.total_lines}</b></div>
+      <div class="rc-row"><span>总字数</span><b>${s.total_chars}</b></div>
+      <div class="rc-row"><span>主导情绪</span><b>${s.dominant_emotion}</b></div>
+      <div class="rc-row"><span>段落构成</span><b>${escapeHtml(s.section_composition.join(" → "))}</b></div>
+    </div>
+    <div class="report-card">
+      <div class="rc-title">情绪关键词</div>
+      <div class="tag-list">${rep.emotions.length?rep.emotions.slice(0,5).map(e=>`<span class="tag warm">${e.name} ×${e.score}</span>`).join(""):'<span class="tag">未检出明显情绪词</span>'}</div>
+      <div class="rc-title" style="margin-top:14px">核心意象</div>
+      <div class="tag-list">${rep.images.length?rep.images.map(i=>`<span class="tag green">${i.word} ×${i.count}</span>`).join(""):'<span style="font-size:11px;color:var(--txt3)">无明显意象词</span>'}</div>
+      <div class="rc-title" style="margin-top:14px">韵脚 / 句尾</div>
+      <div class="tag-list">${rep.rhymes.length?rep.rhymes.map(r=>`<span class="tag">${r.char} ×${r.count}</span>`).join(""):'<span style="font-size:11px;color:var(--txt3)">未发现明显押韵</span>'}</div>
+    </div>
+    <div class="report-card">
+      <div class="rc-title">段落情绪曲线</div>
+      <div class="curve">${rep.emotion_curve.map(c=>{
+        const h = Math.min(100, Math.abs(c.score)*12+8);
+        const neg = c.score<0;
+        return `<div><div class="curve-bar" style="height:${h}px;${neg?"background:linear-gradient(180deg,var(--led-red),rgba(224,100,79,.25))":""}"></div></div>`;
+      }).join("")}</div>
+      <div style="display:flex;gap:4px;overflow:auto">${rep.emotion_curve.map(c=>`<div class="curve-label" style="flex:1;min-width:36px">${escapeHtml(c.type||c.section||"")}</div>`).join("")}</div>
+      <div style="font-size:11px;color:var(--txt3);margin-top:8px">副歌重复 ${rep.chorus_repeat} 次</div>
+    </div>
+    <div class="report-card full">
+      <div class="rc-title">结构诊断</div>
+      <ul class="suggest-list">${notesHtml(s.structure_notes)}</ul>
+    </div>
+    <div class="report-card full">
+      <div class="rc-title">仿写建议</div>
+      <ul class="suggest-list">${sugg}</ul>
+    </div>
+    <div class="report-card full">
+      <div class="rc-title">解读生成的风格提示词（可套用）</div>
+      <div class="style-output" id="generatedStyle">${escapeHtml(rep.generated_style)}</div>
+      <button class="btn-outline accent" style="margin-top:10px" onclick="applyStyle()">套用到风格输入框</button>
+    </div>`;
+}
+function notesHtml(notes){ return notes.map(n=>`<li>${escapeHtml(n)}</li>`).join(""); }
+function applyStyle(){
+  const el = $("#generatedStyle");
+  if(el){ $("#styleInput").value = el.textContent; toast("已套用解读风格","success"); }
+}
+async function rewriteFramework(){
+  const lyrics = $("#lyricsInput").value;
+  if(!lyrics.trim()){ toast("请先填写原歌词","error"); return; }
+  try{
+    const r = await fetch(API+"/api/rewrite_hints",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({lyrics, target_style:$("#styleInput").value})
+    }).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"生成失败");
+    const fw = r.hints.structure_framework;
+    const template = `\n\n${fw}\n（按上方段落结构仿写，保持 [标记]，副歌提炼核心 hook。）\n`;
+    $("#lyricsInput").value = lyrics.trimEnd() + template;
+    renderLyrics();
+    $("#lyricsInput").focus();
+    toast("已追加仿写框架","success");
+  }catch(e){ toast("生成框架失败："+e.message,"error"); }
+}
+
+/* ===== 草稿 ===== */
+async function saveDraft(){
+  const cfg = collectConfig();
+  const name = cfg.title || (cfg.lyrics.split("\n").find(l=>l.trim())||"未命名").slice(0,18);
+  try{
+    const r = await fetch(API+"/api/draft/save",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({name, mode:cfg.mode, style:cfg.style, lyrics:cfg.lyrics, params:{
+        duration:cfg.duration,seed:cfg.seed,bpm:cfg.bpm,keyscale:cfg.keyscale,
+        timesignature:cfg.timesignature,language:cfg.language}, model:cfg.model})
+    }).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"保存失败");
+    toast("草稿已保存","success"); loadDrafts();
+  }catch(e){ toast("保存失败："+e.message,"error"); }
+}
+function loadDraft(id){
+  fetch(API+`/api/draft/get?id=${id}`).then(x=>x.json()).then(r=>{
+    if(!r.ok) return toast("读取草稿失败","error");
+    const d = r.draft;
+    $("#styleInput").value = d.style||"";
+    $("#lyricsInput").value = d.lyrics||"";
+    $("#titleInput").value = d.name==="未命名草稿"?"":d.name;
+    const p = d.params||{};
+    if(p.duration)$("#duration").value=p.duration;
+    if(p.seed)$("#seed").value=p.seed;
+    if(p.bpm)$("#bpm").value=p.bpm;
+    if(p.keyscale)$("#keyscale").value=p.keyscale;
+    if(p.timesignature)$("#timesignature").value=p.timesignature;
+    if(p.language)$("#language").value=p.language;
+    switchMode(d.mode||"create");
+    renderLyrics(); toast("草稿已载入","success");
+    window.scrollTo({top:0,behavior:"smooth"});
+  });
+}
+async function deleteDraft(id){
+  await fetch(API+"/api/draft/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id})});
+  loadDrafts(); toast("草稿已删除");
+}
+
+/* ===== 历史 ===== */
+async function loadHistory(){
+  try{
+    const r = await fetch(API+"/api/history").then(x=>x.json());
+    const items = r.items||[];
+    $("#historyCount").textContent = items.length;
+    const box = $("#historyList");
+    if(!items.length){ box.innerHTML='<div class="list-empty">暂无历史记录，生成作品后会自动保存在这里</div>'; return; }
+    box.innerHTML = items.map(it=>{
+      const st = it.status||"running";
+      return `<div class="list-card" onclick="openDetail('${it.id}')">
+        <div class="lc-top"><span class="lc-title">${escapeHtml(it.title||"未命名作品")}</span>
+          <span class="lc-badge badge-${it.model}">${modelName(it.model)}</span></div>
+        <div class="lc-meta"><span>${it.mode==="imitate"?"◇ 仿写":"✦ 创作"}</span>
+          <span>${it.created_at?it.created_at.slice(5,16).replace("T"," "):""}</span></div>
+        <div class="lc-meta" style="margin-top:4px"><span class="lc-status st-${st}">${{completed:"✓ 已完成",running:"◌ 生成中",timeout:"! 超时",cancelled:"已取消"}[st]||st}</span></div>
+      </div>`;
+    }).join("");
+  }catch(e){}
+}
+let detailRecord=null;
+function openDetail(id){
+  fetch(API+`/api/history/get?id=${id}`).then(x=>x.json()).then(r=>{
+    if(!r.ok) return toast("读取失败","error");
+    detailRecord = r.record;
+    const d = r.record;
+    $("#detailTitle").textContent = d.title||"作品详情";
+    const outs = (d.outputs||[]).map(f=>{
+      const url = `/api/audio?filename=${encodeURIComponent(f.filename)}&subfolder=${encodeURIComponent(f.subfolder||"")}&type=${encodeURIComponent(f.type||"output")}`;
+      return `<a class="detail-play" href="${url}" download="${f.filename}">↓ 下载 ${escapeHtml(f.filename)}</a>
+              <audio controls src="${url}" style="width:100%;margin-bottom:10px"></audio>`;
+    }).join("") || '<div style="color:var(--txt3);font-size:12px">暂无音频产物</div>';
+    const params = Object.entries(d.params||{}).filter(([k,v])=>v!=null&&v!=="")
+      .map(([k,v])=>`<div class="rc-row"><span>${k}</span><b>${v}</b></div>`).join("");
+    let analysisHtml="";
+    if(d.analysis){ analysisHtml = `<div class="detail-section"><h4>仿写解读</h4>
+      <div class="rc-row"><span>主导情绪</span><b>${d.analysis.summary.dominant_emotion}</b></div>
+      <div class="rc-row"><span>段落 / 句数</span><b>${d.analysis.summary.total_sections} / ${d.analysis.summary.total_lines}</b></div>
+      <div class="style-output">${escapeHtml(d.analysis.generated_style)}</div></div>`; }
+    $("#detailBody").innerHTML = `
+      <div class="detail-section"><h4>音频</h4>${outs}</div>
+      <div class="detail-section"><h4>基本信息</h4>
+        <div class="rc-row"><span>模型</span><b>${modelName(d.model)}</b></div>
+        <div class="rc-row"><span>模式</span><b>${d.mode==="imitate"?"仿写":"创作"}</b></div>
+        <div class="rc-row"><span>时间</span><b>${d.created_at||""}</b></div>
+        ${params}</div>
+      ${analysisHtml}
+      <div class="detail-section"><h4>风格提示词</h4><div class="detail-lyrics">${escapeHtml(d.style||"")}</div></div>
+      <div class="detail-section"><h4>歌词</h4><div class="detail-lyrics">${escapeHtml(d.lyrics||"")}</div></div>`;
+    $("#detailModal").style.display="grid";
+  });
+}
+
+/* ===== 底部 tab / 草稿列表 ===== */
+async function loadDrafts(){
+  try{
+    const r = await fetch(API+"/api/drafts").then(x=>x.json());
+    const items = r.drafts||[];
+    $("#draftCount").textContent = items.length;
+    const box = $("#draftList");
+    if(!items.length){ box.innerHTML='<div class="list-empty">暂无草稿，点击「保存为草稿」保存当前风格与歌词</div>'; return; }
+    box.innerHTML = items.map(d=>`<div class="list-card" onclick="loadDraft('${d.id}')">
+      <div class="lc-top"><span class="lc-title">${escapeHtml(d.name)}</span>
+        <span class="lc-badge badge-${d.mode}">${d.mode==="imitate"?"仿写":"创作"}</span></div>
+      <div class="lc-meta"><span>${(d.style||"").slice(0,26)}</span></div>
+      <div class="lc-meta" style="margin-top:4px"><span>${d.updated_at?d.updated_at.slice(5,16).replace("T"," "):""}</span></div>
+      <div class="lc-actions"><button class="lc-mini del" onclick="event.stopPropagation();deleteDraft('${d.id}')">删除</button></div>
+    </div>`).join("");
+  }catch(e){}
+}
+
+/* ===== 工具 ===== */
+function toast(msg,type=""){
+  const t = $("#toast");
+  t.textContent = msg; t.className = "toast show "+type;
+  clearTimeout(t._t); t._t = setTimeout(()=>t.className="toast",2600);
+}
+async function checkHealth(){
+  try{
+    const r = await fetch(API+"/api/health").then(x=>x.json());
+    const chip = $("#comfyStatus");
+    chip.className = "status-chip "+(r.ok?"ok":"err");
+    chip.querySelector(".label").textContent = r.ok?"ComfyUI 已连接":"ComfyUI 未连接";
+  }catch(e){
+    const chip=$("#comfyStatus"); chip.className="status-chip err"; chip.querySelector(".label").textContent="后端未启动";
+  }
+}
+async function updateQueue(){
+  try{
+    const r = await fetch(API+"/api/queue").then(x=>x.json());
+    if(r.ok) $("#queueChip").textContent = `队列：运行中 ${r.running} · 等待 ${r.pending}`;
+  }catch(e){}
+}
+
+/* ===== 事件绑定 ===== */
+function bind(){
+  $("#lyricsInput").addEventListener("input",renderLyrics);
+  $("#lyricsInput").addEventListener("scroll",()=>{ $("#lyricsHighlight").scrollTop = $("#lyricsInput").scrollTop; $("#lyricsHighlight").scrollLeft = $("#lyricsInput").scrollLeft; });
+  $$(".mark-btn").forEach(b=>b.addEventListener("click",()=>insertMark(b.dataset.mark)));
+  $$(".mode-btn").forEach(b=>b.addEventListener("click",()=>switchMode(b.dataset.mode)));
+  $("#generateBtn").addEventListener("click",generate);
+  $("#randomSeed").addEventListener("click",()=>{ $("#seed").value=Math.floor(Math.random()*1e9); });
+  $("#saveDraftBtn").addEventListener("click",saveDraft);
+  $("#analyzeBtn").addEventListener("click",analyze);
+  $("#rewriteBtn").addEventListener("click",rewriteFramework);
+  $("#applyAnalyzedStyle").addEventListener("click",applyStyle);
+  $("#refreshModels").addEventListener("click",()=>{ loadModels(); checkHealth(); toast("模型列表已刷新"); });
+  $$(".bottom-tab").forEach(t=>t.addEventListener("click",()=>{
+    $$(".bottom-tab").forEach(x=>x.classList.toggle("active",x===t));
+    const isHis = t.dataset.tab==="history";
+    $("#historyList").style.display = isHis?"grid":"none";
+    $("#draftList").style.display = isHis?"none":"grid";
+  }));
+  $("#collapseBtn").addEventListener("click",()=>$(".bottom-panel").classList.toggle("collapsed"));
+  $("#modalClose").addEventListener("click",()=>$("#detailModal").style.display="none");
+  $("#detailModal").addEventListener("click",e=>{ if(e.target.id==="detailModal") $("#detailModal").style.display="none"; });
+  $("#playBtn").addEventListener("click",()=>{
+    const a=$("#audioEl"); if(a.paused){a.play();$("#playBtn").textContent="❚❚";}else{a.pause();$("#playBtn").textContent="▶";}
+  });
+}
+
+/* ===== 启动 ===== */
+(async function init(){
+  buildLegend(); buildPresets(); bind(); renderLyrics();
+  await checkHealth(); await loadModels(); await loadHistory(); await loadDrafts();
+  setInterval(updateQueue,15000); updateQueue();
+})();

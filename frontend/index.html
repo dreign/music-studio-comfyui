@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>韵律工坊 · AI 音乐创作与仿写</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- 顶部栏 -->
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">♪</div>
+    <div class="brand-text">
+      <div class="brand-title">韵律工坊</div>
+      <div class="brand-sub">STUDIO CONSOLE · MK II</div>
+    </div>
+  </div>
+  <div class="mode-switch" id="modeSwitch">
+    <button class="mode-btn active" data-mode="create">✦ 创作模式</button>
+    <button class="mode-btn" data-mode="imitate">◇ 仿写模式</button>
+  </div>
+  <div class="top-status">
+    <div class="status-chip" id="comfyStatus"><span class="dot"></span><span class="label">检测 ComfyUI…</span></div>
+    <button class="icon-btn" id="refreshModels" title="刷新模型列表">↻</button>
+  </div>
+</header>
+
+<!-- 主体 -->
+<main class="workspace">
+
+  <!-- 左侧控制面板 -->
+  <aside class="panel control-panel">
+    <div class="panel-head">
+      <h2>创作设置</h2>
+      <span class="panel-hint" id="modelCount">读取模型中…</span>
+    </div>
+
+    <section class="block">
+      <div class="block-title">生成模型 <span class="info" title="读取自本机 ComfyUI，自动识别可用模型">?</span></div>
+      <div class="model-list" id="modelList">
+        <div class="model-card loading">正在读取本机模型…</div>
+      </div>
+    </section>
+
+    <section class="block" id="styleBlock">
+      <div class="block-title">
+        风格 / 提示词
+        <button class="mini-link" id="applyAnalyzedStyle" style="display:none">套用解读风格</button>
+      </div>
+      <textarea id="styleInput" class="style-input" rows="4"
+        placeholder="描述你想要的音乐风格，例如：中文古风，古琴与竹笛，温柔女声，诗意，略带忧伤…"></textarea>
+      <div class="preset-chips" id="stylePresets"></div>
+    </section>
+
+    <section class="block">
+      <div class="block-title">生成参数</div>
+      <div class="param-grid">
+        <label class="param"><span>时长(秒)</span>
+          <input type="number" id="duration" value="90" min="10" max="360" step="5"></label>
+        <label class="param"><span>随机种子</span>
+          <div class="seed-row"><input type="number" id="seed" value="0" min="0"><button class="dice-btn" id="randomSeed" title="随机">🎲</button></div></label>
+      </div>
+      <div class="param-grid" id="aceParams" style="display:none">
+        <label class="param"><span>BPM</span><input type="number" id="bpm" value="120" min="40" max="220"></label>
+        <label class="param"><span>调性</span><select id="keyscale">
+          <option>C major</option><option>D major</option><option>E major</option><option>F major</option>
+          <option>G major</option><option>A major</option><option>B major</option>
+          <option>C minor</option><option>D minor</option><option>E minor</option><option>F minor</option>
+          <option>G minor</option><option>A minor</option><option>B minor</option></select></label>
+        <label class="param"><span>拍号</span><select id="timesignature">
+          <option>4</option><option>3</option><option>2</option><option>6</option></select></label>
+        <label class="param"><span>语言</span><select id="language">
+          <option value="zh">中文</option><option value="en">英语</option><option value="yue">粤语</option>
+          <option value="ja">日语</option><option value="ko">韩语</option></select></label>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="block-title">作品标题</div>
+      <input type="text" id="titleInput" class="title-input" placeholder="给作品起个名字（可留空）">
+    </section>
+
+    <div class="action-area">
+      <button class="btn-primary" id="generateBtn"><span>♪</span> 开始生成音乐</button>
+      <button class="btn-ghost" id="saveDraftBtn">保存为草稿</button>
+    </div>
+  </aside>
+
+  <!-- 中间主工作区 -->
+  <section class="panel main-panel">
+
+    <!-- 歌词编辑器 -->
+    <div class="lyrics-section">
+      <div class="lyrics-toolbar">
+        <div class="lyrics-title">
+          <h2>歌词编辑器</h2>
+          <span class="lyrics-tip">TRACK 01 · 标记行自动着色</span>
+        </div>
+        <div class="mark-buttons" id="markButtons">
+          <button class="mark-btn" data-mark="Verse">主歌</button>
+          <button class="mark-btn" data-mark="Pre-Chorus">预副歌</button>
+          <button class="mark-btn chorus" data-mark="Chorus">副歌</button>
+          <button class="mark-btn" data-mark="Bridge">桥段</button>
+          <button class="mark-btn" data-mark="Rap">说唱</button>
+          <button class="mark-btn" data-mark="Outro">尾奏</button>
+        </div>
+      </div>
+
+      <div class="editor-wrap">
+        <div class="lyrics-highlight" id="lyricsHighlight" aria-hidden="true"></div>
+        <textarea id="lyricsInput" class="lyrics-input" spellcheck="false"
+          placeholder="在这里写歌词…&#10;&#10;用 [Verse] [Chorus] 等标记分段，例如：&#10;&#10;[Verse]&#10;晨光落在窗前&#10;城市在脚下醒来&#10;&#10;[Chorus]&#10;和我一起奔向阳光&#10;把阴影远远抛在身后"></textarea>
+      </div>
+
+      <div class="lyrics-footer">
+        <div class="legend" id="legend"></div>
+        <div class="lyrics-stats" id="lyricsStats">0 行 · 0 字 · 0 段落</div>
+      </div>
+    </div>
+
+    <!-- 仿写模式面板 -->
+    <div class="imitate-panel" id="imitatePanel" style="display:none">
+      <div class="imitate-head">
+        <div>
+          <h2>歌词解读</h2>
+          <p class="imitate-sub">仿写模式下，工具会先解读原曲的结构、韵脚、意象与情绪曲线</p>
+        </div>
+        <div class="imitate-actions">
+          <button class="btn-outline" id="analyzeBtn">◈ 解读当前歌词</button>
+          <button class="btn-outline accent" id="rewriteBtn" style="display:none">✎ 生成仿写框架</button>
+        </div>
+      </div>
+      <div class="analysis-empty" id="analysisEmpty">
+        <div class="empty-icon">◈</div>
+        <div>点击「解读当前歌词」查看分析报告</div>
+      </div>
+      <div class="analysis-report" id="analysisReport" style="display:none"></div>
+    </div>
+
+    <!-- 输出 / 播放器 -->
+    <div class="output-panel" id="outputPanel">
+      <div class="output-head">
+        <h2>生成进度与作品</h2>
+        <div class="queue-chip" id="queueChip"></div>
+      </div>
+      <div class="output-idle" id="outputIdle">
+        <div class="empty-icon">♪</div>
+        <div>设置好风格与歌词，点击「开始生成音乐」</div>
+      </div>
+      <div class="job-status" id="jobStatus" style="display:none">
+        <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+        <div class="job-status-text" id="jobStatusText">正在提交任务…</div>
+      </div>
+      <div class="player" id="player" style="display:none">
+        <button class="play-btn" id="playBtn">▶</button>
+        <div class="player-info">
+          <div class="player-title" id="playerTitle">作品</div>
+          <div class="player-meta" id="playerMeta"></div>
+          <audio id="audioEl" controls></audio>
+        </div>
+        <a class="download-btn" id="downloadBtn" href="#" download>↓ 下载</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 底部：草稿 + 历史 -->
+<section class="bottom-panel">
+  <div class="bottom-tabs">
+    <button class="bottom-tab active" data-tab="history">历史记录 <span class="tab-count" id="historyCount">0</span></button>
+    <button class="bottom-tab" data-tab="drafts">我的草稿 <span class="tab-count" id="draftCount">0</span></button>
+    <div class="bottom-spacer"></div>
+    <button class="collapse-btn" id="collapseBtn" title="收起/展开">▾</button>
+  </div>
+  <div class="bottom-content" id="bottomContent">
+    <div class="list-grid" id="historyList"><div class="list-empty">暂无历史记录，生成作品后会自动保存在这里</div></div>
+    <div class="list-grid" id="draftList" style="display:none"><div class="list-empty">暂无草稿，点击「保存为草稿」保存当前风格与歌词</div></div>
+  </div>
+</section>
+
+<!-- 提示条 -->
+<div class="toast" id="toast"></div>
+
+<!-- 历史详情弹窗 -->
+<div class="modal" id="detailModal" style="display:none">
+  <div class="modal-box">
+    <div class="modal-head"><h3 id="detailTitle">作品详情</h3><button class="modal-close" id="modalClose">×</button></div>
+    <div class="modal-body" id="detailBody"></div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

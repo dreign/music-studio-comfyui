@@ -1,0 +1,23 @@
+# 运行时个人数据（草稿、历史、生成的音频）—— 不入库
+# 仅保留 data/.gitkeep 作为目录占位
+data/*
+!data/.gitkeep
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+.idea/
+.vscode/
+
+# Edge / 浏览器截图与快照等临时产物
+_snapshot*.html
+_render*.png
