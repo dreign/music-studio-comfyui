@@ -1383,8 +1383,14 @@ function renderLyricsPanel(){
   let sub = "";
   if(lines.length){
     const srcs = lyricClips().map(x => (lyCache[x.clip.sid] || {}).source).filter(Boolean);
-    const est = srcs.includes("estimated") || !srcs.length;
-    sub = '<span>' + lines.length + ' 句</span><span>' + (est ? "时间轴按段落 / 句长估算" : "时间轴按段落时间标记") + '</span><span>点击歌词可跳转</span>';
+    let srcLbl;
+    if(srcs.length && srcs.every(s => s === "asr")) srcLbl = "ASR 词级对齐（未匹配句插值）";
+    else if(srcs.includes("asr")) srcLbl = "ASR / 其他时间轴混合";
+    else if(srcs.length && srcs.every(s => s === "light")) srcLbl = "音频人声能量轻量对齐";
+    else if(srcs.includes("light")) srcLbl = "音频对齐 / 估算混合";
+    else if(srcs.length && srcs.every(s => s === "timestamps")) srcLbl = "歌词段落时间标记";
+    else srcLbl = "按段落 / 句长估算";
+    sub = '<span>' + lines.length + ' 句</span><span>' + srcLbl + '</span><span>点击歌词可跳转</span>';
   }else if(loading){
     sub = '<span>正在读取歌词…</span>';
   }

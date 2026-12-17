@@ -1231,12 +1231,23 @@ function updateDetailLyric(t, doScroll){
     }
   }
 }
-function bindDetailLyrics(){
-  const list=$("#detailLyList");
-  if(!list) return;
-  detailLy.list=list;
-  detailLy.lineEls=Array.from(list.querySelectorAll(".detail-ly-line"));
-  detailLy.active=-1;
+let detailAsrBusy=false;
+function detailLrcNoteHtml(d){
+  const src=(d && d.lrc && d.lrc.source) || "";
+  let s;
+  if(src==="asr"){
+    const a=(d.lrc.align&&d.lrc.align.asr)||{};
+    s=`语音识别（ASR）词级对齐${a.matched?` · ${a.matched}/${a.total} 句直接匹配，其余插值`:""}`;
+  }else if(src==="light"){
+    s="音频人声能量轻量对齐（自动跳过前奏 / 长间奏 / 尾奏）";
+  }else if(src==="timestamps"){
+    s="歌词显式段落时间标记（非音频检测）";
+  }else{
+    s="按段落 / 句长比例估算（未分析音频）";
+  }
+  return s;
+}
+function bindDetailAudio(){
   const audios=Array.from(document.querySelectorAll("#detailBody audio"));
   const tick=()=>{
     const a=detailLy.audio;
@@ -1264,14 +1275,75 @@ function bindDetailLyrics(){
     });
   });
   if(audios.length) detailLy.audio=audios[0];
+}
+function bindDetailLyList(){
+  const list=$("#detailLyList");
+  detailLy.list=list || null;
+  detailLy.lineEls=list ? Array.from(list.querySelectorAll(".detail-ly-line")) : [];
+  detailLy.active=-1;
+  if(!list) return;
   list.addEventListener("click", e=>{
     const el=e.target.closest(".detail-ly-line");
     if(!el) return;
     const t=parseFloat(el.dataset.t)||0;
-    const a=detailLy.audio || audios[0];
+    const a=detailLy.audio || document.querySelector("#detailBody audio");
     if(a){ try{ a.currentTime=Math.max(0, t); }catch(err){} }
     updateDetailLyric(t, true);
   });
+}
+function detailLyListHtml(lines){
+  return `<div class="detail-ly-list" id="detailLyList">${lines.map((l,i)=>
+    `<div class="detail-ly-line${l.gap?" gap":""}" data-i="${i}" data-t="${l.t}" title="点击跳转到该句">${escapeHtml(l.text)}</div>`).join("")}</div>`;
+}
+async function refineDetailLrc(){
+  if(detailAsrBusy || !detailRecord || !detailRecord.id) return;
+  const btn=$("#detailAsrBtn"), msg=$("#detailAsrMsg");
+  if(!btn) return;
+  detailAsrBusy=true;
+  btn.disabled=true;
+  const oldTxt=btn.textContent;
+  btn.textContent="◌ ASR 精修中…";
+  if(msg){ msg.className="detail-side-status busy"; msg.textContent="正在用语音识别对齐歌词时间戳（首次使用需下载识别模型，约 1–2 分钟）…"; }
+  try{
+    const r=await fetch(API+"/api/history/lrc/refine",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({id:detailRecord.id, method:"asr"})
+    }).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||"精修失败");
+    const lines=parseDetailLrc(r.lrc||"");
+    if(lines.length){
+      const list=$("#detailLyList");
+      const tmp=document.createElement("div");
+      tmp.innerHTML=detailLyListHtml(lines);
+      const newList=tmp.firstElementChild;
+      if(list && newList) list.replaceWith(newList);
+      detailLy.lines=lines;
+      if(detailRecord) detailRecord.lrc=r.meta||{source:r.source,align:r.align};
+      bindDetailLyList();
+      const noteEl=$("#detailLrcNote");
+      if(noteEl) noteEl.textContent="播放时歌词自动高亮并滚动 · "+detailLrcNoteHtml(detailRecord)+" · 点击任意行跳转进度";
+      const preEl=$("#detailLrcPre");
+      if(preEl) preEl.textContent=r.lrc||"";
+      const a=detailLy.audio || document.querySelector("#detailBody audio");
+      updateDetailLyric(a ? (a.currentTime||0) : 0, true);
+    }
+    if(r.warning){
+      if(msg){ msg.className="detail-side-status warn"; msg.textContent="⚠ "+r.warning; }
+      toast(r.warning,"error");
+    }else{
+      const aa=(r.align&&r.align.asr)||{};
+      const tip=`✓ 已按语音识别对齐（${aa.matched||0}/${aa.total||lines.length} 句直接匹配）`;
+      if(msg){ msg.className="detail-side-status ok"; msg.textContent=tip; }
+      toast("歌词时间轴 ASR 精修完成","success");
+    }
+  }catch(e){
+    if(msg){ msg.className="detail-side-status err"; msg.textContent="✗ "+(e.message||"精修失败"); }
+    toast("ASR 精修失败："+(e.message||""),"error");
+  }finally{
+    detailAsrBusy=false;
+    btn.disabled=false;
+    btn.textContent=oldTxt;
+  }
 }
 function renderDetail(d, filled, lrcText){
   stopDetailLySync();
@@ -1292,22 +1364,24 @@ function renderDetail(d, filled, lrcText){
   const lyLines = lrcText ? parseDetailLrc(lrcText) : [];
   let sideHtml = "";
   if(lrcText || d.lyrics){
-    const srcNote = d.lrc && d.lrc.source === "timestamps" ? "按段落时间标记" : "时间轴按段落 / 句长估算";
     let bodyHtml;
     if(lyLines.length){
-      bodyHtml = `<div class="detail-ly-list" id="detailLyList">${lyLines.map((l,i)=>
-        `<div class="detail-ly-line${l.gap?" gap":""}" data-i="${i}" data-t="${l.t}" title="点击跳转到该句">${escapeHtml(l.text)}</div>`).join("")}</div>`;
+      bodyHtml = detailLyListHtml(lyLines);
     }else{
       bodyHtml = `<div class="detail-ly-raw">${escapeHtml(d.lyrics||"（暂无歌词）")}</div>`;
     }
     sideHtml = `<aside class="detail-side">
       <div class="detail-side-head">
         <div class="detail-side-title"><span>♪ 同步歌词</span><span class="detail-side-badge">${lyLines.length?"LRC":"原文"}</span></div>
-        <div class="detail-side-sub">${lyLines.length?`播放时歌词自动高亮并滚动 · ${srcNote} · 点击任意行可跳转进度`:"该作品暂无 LRC 时间轴，以下为歌词原文"}</div>
-        ${lyLines.length?`<a class="btn-outline accent" href="/api/history/lrc?id=${encodeURIComponent(d.id)}" download>↓ 下载 .lrc</a>`:""}
+        <div class="detail-side-sub"${lyLines.length?" id=\"detailLrcNote\"":""}>${lyLines.length?`播放时歌词自动高亮并滚动 · ${escapeHtml(detailLrcNoteHtml(d))} · 点击任意行跳转进度`:"该作品暂无 LRC 时间轴，以下为歌词原文"}</div>
+        ${lyLines.length?`<div class="detail-side-actions">
+          <a class="btn-outline accent" href="/api/history/lrc?id=${encodeURIComponent(d.id)}" download>↓ 下载 .lrc</a>
+          <button class="btn-outline accent" id="detailAsrBtn" title="用语音识别（faster-whisper）识别歌声词级时间戳来精修歌词时间轴；识别不准时自动回退">✨ ASR 精修</button>
+        </div>
+        <div class="detail-side-status" id="detailAsrMsg"></div>`:""}
       </div>
       ${bodyHtml}
-      ${lyLines.length?`<div class="detail-side-foot"><details><summary>查看 LRC 原文</summary><pre>${escapeHtml(lrcText)}</pre></details></div>`:""}
+      ${lyLines.length?`<div class="detail-side-foot"><details><summary>查看 LRC 原文</summary><pre id="detailLrcPre">${escapeHtml(lrcText)}</pre></details></div>`:""}
     </aside>`;
   }
   const fillBar = filled ? `<div class="detail-filled">
@@ -1334,7 +1408,12 @@ function renderDetail(d, filled, lrcText){
   detailLy.active = -1;
   detailLy.lineEls = [];
   detailLy.list = null;
-  if(lyLines.length) bindDetailLyrics();
+  if(sideHtml) bindDetailAudio();
+  if(lyLines.length){
+    bindDetailLyList();
+    const asrBtn = $("#detailAsrBtn");
+    if(asrBtn) asrBtn.addEventListener("click", refineDetailLrc);
+  }
   const back = $("#detailBackEdit");
   if(back) back.addEventListener("click", ()=>{
     closeDetailModal();

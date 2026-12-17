@@ -219,10 +219,27 @@ def _layout_explicit(sections, dur):
     return out
 
 
+def parse_sections_clean(lyrics):
+    """同 parse_sections，但歌词里存在真实歌词行时剔除（舞台提示）行（它们不会被唱出来）"""
+    sections = parse_sections(lyrics)
+    if any(l["kind"] == "lyric" for s in sections for l in s["lines"]):
+        sections = [dict(s, lines=[l for l in s["lines"] if l["kind"] == "lyric"]) for s in sections]
+    return sections
+
+
+def timed_lines(lyrics):
+    """供音频对齐使用的有序歌词行：[{text, kind, section}]（已剔除舞台提示行）"""
+    out = []
+    for s in parse_sections_clean(lyrics):
+        for l in s["lines"]:
+            out.append({"text": l["text"], "kind": l["kind"], "section": s["label"]})
+    return out
+
+
 def build_lines(lyrics, duration=0.0):
     """歌词 + 歌曲时长 → (lines, source)
     lines: [{t, text, kind, section}]；source: "timestamps" | "estimated" | "none" """
-    sections = parse_sections(lyrics)
+    sections = parse_sections_clean(lyrics)
     if not sections:
         return [], "none"
     dur = max(0.0, float(duration or 0.0))

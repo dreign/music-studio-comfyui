@@ -16,6 +16,7 @@ import os, io, json, time, uuid, re, wave, math, struct, hashlib, shutil, zipfil
 from datetime import datetime
 
 import lrc as lrc_lib
+import align as align_lib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
@@ -50,6 +51,12 @@ MODEL_INFO = {
     "upload": ("用户上传", "用户自行提供，需确保拥有该音频的合法权利"),
 }
 ORIGIN_LABEL = {"history": "历史作品（AI 生成）", "sfx": "配音结果（AI 生成）", "upload": "用户上传"}
+_LYRIC_TIMING_NOTE = {
+    "asr": "语音识别（ASR）词级时间戳对齐，未匹配行按相邻句插值",
+    "audio": "音频人声能量（轻量）对齐，跳过前奏 / 长间奏 / 尾奏，非逐字精确",
+    "timestamps": "歌词显式段落时间标记（非音频检测）",
+    "estimated": "按歌词段落结构与句长比例估算（未分析音频）",
+}
 
 
 # ==================== 基础工具 ====================
@@ -441,24 +448,52 @@ def save_upload(filename, data):
 
 
 # ==================== 同步歌词（LRC） ====================
-def _lyrics_duration(rec):
-    """歌曲真实时长：优先探测音频文件，其次创建时的 duration 参数"""
+LRC_VERSION = 2
+
+
+def _lyrics_audio_path(rec):
+    """歌曲对应的本地音频文件路径（ComfyUI output 或缓存），没有返回 None"""
     try:
         outs = rec.get("outputs") or []
         if outs:
             o = outs[0]
             p = _output_file(o.get("subfolder", ""), o.get("filename", ""))
             if p and os.path.isfile(p):
-                d = _f(_probe_info(p).get("duration"), 0.0)
-                if d > 0.5:
-                    return d
+                return p
     except Exception:
         pass
+    return None
+
+
+def _lyrics_duration(rec):
+    """歌曲真实时长：优先探测音频文件，其次创建时的 duration 参数"""
+    p = _lyrics_audio_path(rec)
+    if p:
+        try:
+            d = _f(_probe_info(p).get("duration"), 0.0)
+            if d > 0.5:
+                return d
+        except Exception:
+            pass
     return max(0.0, _f((rec.get("params") or {}).get("duration"), 0.0))
 
 
-def ensure_record_lrc(rec, force=False):
+def _write_record_lrc(hid, meta, lrc_text):
+    base = os.path.join(HISTORY_DIR, hid)
+    lrc_path, meta_path = base + ".lrc", base + ".lrc.json"
+    try:
+        with open(lrc_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write(lrc_text)
+        _save_json(meta_path, meta)
+        return True
+    except Exception:
+        return False
+
+
+def ensure_record_lrc(rec, force=False, method=None, model_size=None):
     """确保某条历史作品有对应的 LRC 歌词文件（data/history/<id>.lrc + .lrc.json 缓存）。
+    method: None/"light" 默认音频能量轻量对齐（无音频则回退文本估算）；
+            "asr" 使用 faster-whisper 词级时间戳精修（失败自动回退轻量对齐）。
     返回含 lines 的完整元数据；无歌词 / 未完成 / 失败返回 None。"""
     if not isinstance(rec, dict):
         return None
@@ -471,25 +506,79 @@ def ensure_record_lrc(rec, force=False):
     base = os.path.join(HISTORY_DIR, hid)
     lrc_path, meta_path = base + ".lrc", base + ".lrc.json"
     meta = _load_json(meta_path)
-    if (not force) and meta and os.path.isfile(lrc_path) and meta.get("lines"):
+    if (not force) and meta and meta.get("version", 1) >= LRC_VERSION and os.path.isfile(lrc_path) and meta.get("lines"):
         return meta
     dur = _lyrics_duration(rec)
     title = _rec_title(rec)
-    built = lrc_lib.build_for_song(lyrics, dur, title=title)
-    if not built["lines"]:
-        return None
+    audio_path = _lyrics_audio_path(rec)
+    want = method or "light"
+    timed = lrc_lib.timed_lines(lyrics)
+    lines, source, lrc_text = None, "", ""
+    align_info = {}
+    if timed and audio_path and want in ("light", "asr"):
+        if want == "asr":
+            lines, ai = align_lib.align_asr(timed, dur, audio_path, model_size=model_size)
+            align_info["asr"] = ai
+            if lines:
+                source = "asr"
+            else:
+                # ASR 失败（未安装 / 识别过少 / 匹配率低）→ 回退轻量音频对齐
+                lines, ai2 = align_lib.align_light(timed, dur, audio_path)
+                align_info["light"] = ai2
+                if lines:
+                    source = "light"
+        else:
+            lines, ai = align_lib.align_light(timed, dur, audio_path)
+            align_info["light"] = ai
+            if lines:
+                source = "light"
+    if lines:
+        lrc_text = lrc_lib.to_lrc(lines, title=title, artist="", length=dur)
+    else:
+        built = lrc_lib.build_for_song(lyrics, dur, title=title)
+        if not built["lines"]:
+            return None
+        lines, source, lrc_text = built["lines"], built["source"], built["lrc"]
     meta = {
-        "file": hid + ".lrc", "title": title, "source": built["source"],
-        "duration": built["duration"], "line_count": built["line_count"],
-        "generated_at": _now(), "lines": built["lines"],
+        "version": LRC_VERSION, "file": hid + ".lrc", "title": title, "source": source,
+        "method": "asr" if source == "asr" else ("light" if source == "light" else "text"),
+        "align": align_info,
+        "duration": round(dur, 2) if dur > 0 else (lines[-1]["t"] + 3.0 if lines else 0),
+        "line_count": len(lines), "generated_at": _now(), "lines": lines,
     }
-    try:
-        with open(lrc_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
-            f.write(built["lrc"])
-        _save_json(meta_path, meta)
-    except Exception:
+    if not _write_record_lrc(hid, meta, lrc_text):
         return None
     return meta
+
+
+def refine_record_lrc(rec, method="asr", model_size=None):
+    """手动精修某条历史作品的 LRC（默认 ASR 词级对齐）；返回前端可直接刷新的结果"""
+    if not isinstance(rec, dict):
+        return {"ok": False, "error": "作品不存在"}
+    if not (rec.get("lyrics") or "").strip():
+        return {"ok": False, "error": "这首歌没有歌词"}
+    if rec.get("status") != "completed" or not (rec.get("outputs") or []):
+        return {"ok": False, "error": "作品尚未生成完成"}
+    if method == "asr" and not align_lib.asr_available():
+        return {"ok": False, "error": "本机未安装 faster-whisper，无法使用 ASR 精修（可改用轻量对齐）"}
+    meta = ensure_record_lrc(rec, force=True, method=method, model_size=model_size)
+    if not meta:
+        return {"ok": False, "error": "歌词时间轴生成失败"}
+    lrc_text = ""
+    try:
+        with open(os.path.join(HISTORY_DIR, meta["file"]), encoding="utf-8-sig") as f:
+            lrc_text = f.read()
+    except Exception:
+        pass
+    out = {
+        "ok": True, "id": rec.get("id"), "source": meta.get("source"), "method": meta.get("method"),
+        "lines": meta.get("lines") or [], "line_count": meta.get("line_count", 0),
+        "lrc": lrc_text, "align": meta.get("align") or {}, "meta": {k: v for k, v in meta.items() if k != "lines"},
+    }
+    if method == "asr" and meta.get("source") != "asr":
+        ai = (meta.get("align") or {}).get("asr") or {}
+        out["warning"] = "ASR 精修未成功，已回退为音频轻量对齐" + ("：" + ai["error"] if ai.get("error") else "")
+    return out
 
 
 def attach_record_lrc(rec, force=False):
@@ -597,7 +686,14 @@ def compose_project_lrc(proj, title="", artist="", length=0.0, shift=0.0):
         return None
     text = lrc_lib.to_lrc(dedup, title=title, artist=artist, length=length, shift=shift)
     srcs = set(it.get("source") for it in clips)
-    timing = "timestamps" if srcs == {"timestamps"} else "estimated"
+    if srcs and srcs <= {"asr"}:
+        timing = "asr"
+    elif srcs & {"asr", "light"}:
+        timing = "audio"
+    elif srcs == {"timestamps"}:
+        timing = "timestamps"
+    else:
+        timing = "estimated"
     return {
         "lines": dedup, "lrc": text, "count": len(dedup),
         "time_shift_sec": round(shift, 3), "timing": timing,
@@ -1110,8 +1206,11 @@ def export_project(body):
                     "time_shift_sec": round(cue_dur, 3),
                     "timing": composed.get("timing", "estimated"),
                     "songs": composed["songs"],
-                    "note": ("时间轴按歌词段落与句长估算，并与时间线片段位置对齐；片头显式提示音 %.2fs 偏移已计入" % cue_dur)
-                            if cue_dur > 0 else "时间轴按歌词段落与句长估算，并与时间线片段位置对齐",
+                    "note": ("%s；并与时间线片段位置对齐；片头显式提示音 %.2fs 偏移已计入"
+                             % (_LYRIC_TIMING_NOTE.get(composed.get("timing"), _LYRIC_TIMING_NOTE["estimated"]), cue_dur))
+                            if cue_dur > 0 else
+                            ("%s；并与时间线片段位置对齐"
+                             % _LYRIC_TIMING_NOTE.get(composed.get("timing"), _LYRIC_TIMING_NOTE["estimated"])),
                 }
             elif "lyrics" not in manifest:
                 manifest["lyrics"] = {"included": False, "reason": "时间线上没有带歌词的歌曲片段"}
@@ -1250,7 +1349,8 @@ def _compliance_text(m, cue_dur):
     ly = m.get("lyrics") or {}
     if ly.get("included"):
         A("已附带同步歌词文件：%s（共 %d 句）" % (ly.get("file", ""), ly.get("line_count", 0)))
-        A("时间轴：按歌词段落结构与句长比例估算，并映射到成片时间线（片段起点 / 裁剪入点 / 显式提示音偏移均已计入），")
+        A("时间轴：%s，并映射到成片时间线（片段起点 / 裁剪入点 / 显式提示音偏移均已计入），"
+          % _LYRIC_TIMING_NOTE.get(ly.get("timing"), _LYRIC_TIMING_NOTE["estimated"]))
         A("并非模型输出的逐字/逐句精确对齐；如需精确歌词时间可在播放器中手动微调。")
         if ly.get("songs"):
             A("包含歌曲：%s" % "、".join(ly["songs"]))

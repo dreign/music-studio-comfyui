@@ -717,6 +717,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, {"ok": False, "error": "歌词文件不存在"})
                 fname = editor_engine._safe_name(meta.get("title") or "歌词", "歌词")[:40] + ".lrc"
                 return self.serve_audio_range(fpath, "text/plain; charset=utf-8", download_name=fname)
+            if path == "/api/lrc/status":
+                return self._send(200, {"ok": True, "asr": bool(editor_engine.align_lib.asr_available()),
+                                        "asr_model": os.environ.get("MS_ASR_MODEL") or "small"})
             if path == "/api/drafts":
                 return self._send(200, {"ok": True, "drafts": drafts_index().get("drafts", [])})
             if path == "/api/reference":
@@ -1042,6 +1045,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(500, {"ok": False, "error": str(e)})
             if path == "/api/editor/export/delete":
                 return self._send(200, editor_engine.delete_export(body.get("id", "")))
+            if path == "/api/history/lrc/refine":
+                hid = str(body.get("id") or "")
+                if not re.match(r"^[A-Za-z0-9_\-]+$", hid or ""):
+                    return self._send(400, {"ok": False, "error": "非法作品编号"})
+                rec = load_json(os.path.join(HISTORY_DIR, hid + ".json"))
+                if not rec:
+                    return self._send(404, {"ok": False, "error": "作品不存在"})
+                method = body.get("method") or "asr"
+                try:
+                    res = editor_engine.refine_record_lrc(rec, method=method)
+                except Exception as e:
+                    return self._send(500, {"ok": False, "error": "歌词精修失败：%s" % e})
+                if res.get("ok") and res.get("meta"):
+                    rec["lrc"] = res["meta"]
+                    history_record(rec)
+                return self._send(200 if res.get("ok") else 400, res)
 
             return self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
