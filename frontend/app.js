@@ -166,6 +166,157 @@ function buildPresets(){
   }));
 }
 
+/* ===== 模型模板库：按模型提供风格提示词 + 歌词模板 ===== */
+const TPL_MODELS = [["yue2","YuE2"],["ace_step15","ACE-Step 1.5"],["minimax_music3","MiniMax Music 3"]];
+let tplState = { data:null, model:null, selectedId:null };
+
+async function openTemplates(){
+  $("#templateModal").style.display = "grid";
+  if(!tplState.model) tplState.model = state.model || "yue2";
+  if(!tplState.data){
+    $("#tplTip").style.display = "none";
+    $("#tplList").innerHTML = `<div class="tpl-loading">正在读取模板库…</div>`;
+    $("#tplDetail").innerHTML = "";
+  }
+  try{
+    if(!tplState.data){
+      const r = await fetch(API+"/api/templates").then(x=>x.json());
+      if(!r.ok) throw new Error(r.error||"读取失败");
+      tplState.data = r;
+    }
+    renderTplModal();
+  }catch(e){
+    $("#tplList").innerHTML = `<div class="tpl-error">读取模板失败：${escapeHtml(e.message)}</div>`;
+    $("#tplDetail").innerHTML = "";
+  }
+}
+function closeTemplates(){ $("#templateModal").style.display = "none"; }
+
+function renderTplModal(){
+  const data = tplState.data;
+  if(!data) return;
+  if(!TPL_MODELS.some(([k])=>k===tplState.model)) tplState.model = "yue2";
+  $("#tplTabs").innerHTML = TPL_MODELS.map(([key,label])=>{
+    const count = (data.templates||[]).filter(t=>t.model===key).length;
+    return `<button class="tpl-tab ${tplState.model===key?"active":""}" data-model="${key}">${label}<i>${count}</i></button>`;
+  }).join("");
+  $$(".tpl-tab").forEach(b=>b.addEventListener("click",()=>{
+    tplState.model = b.dataset.model;
+    const first = (data.templates||[]).find(t=>t.model===tplState.model);
+    tplState.selectedId = first ? first.id : null;
+    renderTplModal();
+  }));
+
+  const tip = data.tips && data.tips[tplState.model];
+  const tipBox = $("#tplTip");
+  if(tip){
+    tipBox.style.display = "block";
+    tipBox.innerHTML = `<div class="tpl-tip-head"><b>${escapeHtml(tip.name)}</b><span>${escapeHtml(tip.format)}</span></div><p>${escapeHtml(tip.tip)}</p>`;
+  }else{
+    tipBox.style.display = "none";
+  }
+
+  const items = (data.templates||[]).filter(t=>t.model===tplState.model);
+  if(!items.some(t=>t.id===tplState.selectedId)) tplState.selectedId = items[0] ? items[0].id : null;
+  $("#tplList").innerHTML = items.length ? items.map(t=>`
+    <button class="tpl-card ${t.id===tplState.selectedId?"active":""}" data-id="${escapeHtml(t.id)}">
+      <div class="tpl-card-top"><span class="tpl-name">${escapeHtml(t.name)}</span><span class="tpl-go">›</span></div>
+      <div class="tpl-desc">${escapeHtml(t.desc)}</div>
+      <div class="tpl-tags">${(t.tags||[]).slice(0,4).map(x=>`<span class="tpl-tag">${escapeHtml(x)}</span>`).join("")}</div>
+    </button>`).join("") : `<div class="tpl-empty">该模型暂无模板</div>`;
+  $$(".tpl-card").forEach(c=>c.addEventListener("click",()=>{
+    tplState.selectedId = c.dataset.id;
+    renderTplModal();
+  }));
+  renderTplDetail();
+}
+
+function renderTplDetail(){
+  const data = tplState.data;
+  if(!data) return;
+  const t = (data.templates||[]).find(x=>x.id===tplState.selectedId);
+  const box = $("#tplDetail");
+  if(!t){ box.innerHTML = `<div class="tpl-empty">请选择左侧模板</div>`; return; }
+  const p = t.params || {};
+  const vocalTxt = (p.vocal||[]).length ? p.vocal.map(v=>v==="male"?"男声":"女声").join(" + ") : "不限定";
+  const params = [
+    ["时长", p.duration ? p.duration + "s" : ""],
+    ["BPM", p.bpm || ""],
+    ["调性", p.keyscale || ""],
+    ["拍号", p.timesignature ? p.timesignature + "/4" : ""],
+    ["人声", vocalTxt],
+  ].filter(([,v])=>v);
+  box.innerHTML = `
+    <div class="tpl-detail-head">
+      <div class="tpl-detail-title">${escapeHtml(t.name)}</div>
+      <div class="tpl-detail-desc">${escapeHtml(t.desc)}</div>
+      <div class="tpl-params">${params.map(([k,v])=>`<span><i>${k}</i><b>${escapeHtml(String(v))}</b></span>`).join("")}</div>
+    </div>
+    <div class="tpl-block">
+      <div class="tpl-block-head"><span>风格提示词</span><button class="ra-mini" id="tplCopyStyle">复制</button></div>
+      <div class="tpl-text">${escapeHtml(t.style)}</div>
+    </div>
+    <div class="tpl-block">
+      <div class="tpl-block-head"><span>歌词模板</span><button class="ra-mini" id="tplCopyLyrics">复制</button></div>
+      <pre class="tpl-lyrics">${escapeHtml(t.lyrics)}</pre>
+    </div>
+    <div class="tpl-actions">
+      <button class="tpl-apply" id="tplApplyAll">套用整套模板</button>
+      <button class="btn-outline" id="tplApplyStyle">仅套用风格</button>
+      <button class="btn-outline" id="tplApplyLyrics">仅套用歌词</button>
+    </div>`;
+  $("#tplCopyStyle").addEventListener("click",()=>copyText(t.style,"风格提示词已复制"));
+  $("#tplCopyLyrics").addEventListener("click",()=>copyText(t.lyrics,"歌词模板已复制"));
+  $("#tplApplyAll").addEventListener("click",()=>applyTemplate(t,"all"));
+  $("#tplApplyStyle").addEventListener("click",()=>applyTemplate(t,"style"));
+  $("#tplApplyLyrics").addEventListener("click",()=>applyTemplate(t,"lyrics"));
+}
+
+async function copyText(text, okMsg){
+  try{
+    await navigator.clipboard.writeText(text||"");
+    toast(okMsg||"已复制","success");
+  }catch(e){ toast("复制失败，请手动选择文本","error"); }
+}
+function applyVocal(vocal){
+  state.vocal = Array.isArray(vocal) ? vocal.slice() : [];
+  $$(".vocal-btn").forEach(b=>b.classList.toggle("active", state.vocal.includes(b.dataset.vocal)));
+}
+function setSelectIfExists(sel, val){
+  if(val===undefined || val===null || val==="") return;
+  const el = $(sel);
+  if(!el) return;
+  if(Array.from(el.options).some(o=>o.value===String(val))) el.value = String(val);
+}
+function applyTemplate(t, what){
+  const p = t.params || {};
+  if(what==="all" || what==="style") $("#styleInput").value = t.style || "";
+  if(what==="all" || what==="lyrics"){
+    $("#lyricsInput").value = t.lyrics || "";
+    renderLyrics();
+  }
+  if(what==="all"){
+    if(!$("#titleInput").value.trim() && t.title) $("#titleInput").value = t.title;
+    if(p.duration) $("#duration").value = p.duration;
+    if(p.bpm) $("#bpm").value = p.bpm;
+    setSelectIfExists("#keyscale", p.keyscale);
+    setSelectIfExists("#timesignature", p.timesignature);
+    setSelectIfExists("#language", p.language);
+    applyVocal(p.vocal);
+    // 模板与模型格式绑定：对应模型本机就绪时自动切换
+    const card = t.model ? $(`.model-card[data-model="${t.model}"]`) : null;
+    if(card && !card.classList.contains("disabled")){
+      selectModel(t.model);
+    }else if(t.model && state.model && t.model!==state.model){
+      toast("该模板对应模型本机未就绪，已套用风格与歌词");
+    }
+  }
+  closeTemplates();
+  const labels = {all:"已套用整套模板", style:"已套用风格提示词", lyrics:"已套用歌词模板"};
+  toast(`${labels[what]}：${t.name}`,"success");
+  window.scrollTo({top:0,behavior:"smooth"});
+}
+
 /* ===== 生成 ===== */
 function collectConfig(){
   return {
@@ -706,6 +857,11 @@ function bind(){
     $("#draftList").style.display = isHis?"none":"grid";
   }));
   $("#collapseBtn").addEventListener("click",()=>$(".bottom-panel").classList.toggle("collapsed"));
+  // 模板库弹窗
+  $("#openTemplates").addEventListener("click",openTemplates);
+  $("#tplClose").addEventListener("click",closeTemplates);
+  $("#templateModal").addEventListener("click",e=>{ if(e.target.id==="templateModal") closeTemplates(); });
+  document.addEventListener("keydown",e=>{ if(e.key==="Escape" && $("#templateModal").style.display!=="none") closeTemplates(); });
   $("#modalClose").addEventListener("click",()=>$("#detailModal").style.display="none");
   $("#detailModal").addEventListener("click",e=>{ if(e.target.id==="detailModal") $("#detailModal").style.display="none"; });
   $("#playBtn").addEventListener("click",()=>{
@@ -718,4 +874,9 @@ function bind(){
   buildLegend(); buildPresets(); bind(); renderLyrics();
   await checkHealth(); await loadModels(); await loadHistory(); await loadDrafts(); loadReferences();
   setInterval(updateQueue,15000); updateQueue();
+  const hashTpl = location.hash.match(/^#templates(?:\/([a-z0-9_]+))?$/);
+  if(hashTpl){
+    if(hashTpl[1]) tplState.model = hashTpl[1];
+    setTimeout(openTemplates, 500);
+  }
 })();

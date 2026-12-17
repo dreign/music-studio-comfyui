@@ -17,6 +17,7 @@ from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime
 
 import lyrics_engine
+import templates as tpl_lib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
@@ -513,6 +514,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, {"ok": False, "comfy": COMFY, "error": str(e)})
             if path == "/api/models":
                 return self._send(200, discover_models())
+            if path == "/api/templates":
+                return self._send(200, {"ok": True, "tips": tpl_lib.MODEL_TIPS, "templates": tpl_lib.TEMPLATES})
             if path == "/api/history":
                 return self._send(200, {"ok": True, "items": list_history()})
             if path == "/api/history/get":

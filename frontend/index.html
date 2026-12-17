@@ -60,10 +60,15 @@
       <div class="param-grid" id="aceParams" style="display:none">
         <label class="param"><span>BPM</span><input type="number" id="bpm" value="120" min="40" max="220"></label>
         <label class="param"><span>调性</span><select id="keyscale">
-          <option>C major</option><option>D major</option><option>E major</option><option>F major</option>
-          <option>G major</option><option>A major</option><option>B major</option>
-          <option>C minor</option><option>D minor</option><option>E minor</option><option>F minor</option>
-          <option>G minor</option><option>A minor</option><option>B minor</option></select></label>
+          <option>C major</option><option>C# major</option><option>Db major</option><option>D major</option>
+          <option>D# major</option><option>Eb major</option><option>E major</option><option>F major</option>
+          <option>F# major</option><option>Gb major</option><option>G major</option><option>G# major</option>
+          <option>Ab major</option><option>A major</option><option>A# major</option><option>Bb major</option>
+          <option>B major</option><option>C minor</option><option>C# minor</option><option>Db minor</option>
+          <option>D minor</option><option>D# minor</option><option>Eb minor</option><option>E minor</option>
+          <option>F minor</option><option>F# minor</option><option>Gb minor</option><option>G minor</option>
+          <option>G# minor</option><option>Ab minor</option><option>A minor</option><option>A# minor</option>
+          <option>Bb minor</option><option>B minor</option></select></label>
         <label class="param"><span>拍号</span><select id="timesignature">
           <option>4</option><option>3</option><option>2</option><option>6</option></select></label>
         <label class="param"><span>语言</span><select id="language">
@@ -91,6 +96,7 @@
       <div class="style-head">
         <h2>风格 / 提示词</h2>
         <div class="style-head-right">
+          <button class="tpl-open" id="openTemplates" title="按模型选择风格与歌词模板">⊞ 模板库</button>
           <span class="vocal-label">人声</span>
           <div class="vocal-toggle" id="vocalToggle">
             <button class="vocal-btn" data-vocal="male" title="男声">♂ 男声</button>
@@ -220,6 +226,25 @@
 
 <!-- 提示条 -->
 <div class="toast" id="toast"></div>
+
+<!-- 风格与歌词模板库弹窗 -->
+<div class="modal" id="templateModal" style="display:none">
+  <div class="modal-box tpl-box">
+    <div class="modal-head tpl-head">
+      <div>
+        <h3>风格与歌词模板库</h3>
+        <div class="tpl-sub">按模型挑选成套的风格提示词与歌词，一键套用</div>
+      </div>
+      <button class="modal-close" id="tplClose">×</button>
+    </div>
+    <div class="tpl-tabs" id="tplTabs"></div>
+    <div class="tpl-tip" id="tplTip" style="display:none"></div>
+    <div class="tpl-body" id="tplBody">
+      <div class="tpl-list" id="tplList"></div>
+      <div class="tpl-detail" id="tplDetail"></div>
+    </div>
+  </div>
+</div>
 
 <!-- 历史详情弹窗 -->
 <div class="modal" id="detailModal" style="display:none">
